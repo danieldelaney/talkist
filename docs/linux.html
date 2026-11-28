@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Talkist for Linux</title>
+    <meta name="description" content="Install Talkist on Linux with one command or download native .deb, .rpm, and Flatpak packages for x86_64 and ARM64." />
+    <meta property="og:title" content="Talkist for Linux" />
+    <meta property="og:description" content="Install Talkist on Linux via script or native .deb, .rpm, and Flatpak packages." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://danieldelaney.net/talkist/linux.html" />
+    <meta property="og:image" content="https://danieldelaney.net/talkist/icon.png" />
+    <link rel="icon" type="image/png" href="icon.png" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #131519;
+        --surface: #1a1d24;
+        --surface-deep: #0e1014;
+        --border: rgba(255, 255, 255, 0.075);
+        --border-strong: rgba(255, 255, 255, 0.14);
+        --text: #f0f2f6;
+        --muted: #969eab;
+        --dim: #666e7b;
+        --teal: #14b8a6;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      }
+
+      * { box-sizing: border-box; }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--sans);
+        font-size: 14.5px;
+        line-height: 1.58;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .wrap {
+        width: 100%;
+        max-width: 620px;
+        margin: 0 auto;
+        padding: clamp(40px, 8vh, 80px) 24px 48px;
+      }
+
+      /* ── Unit 1: Back + Identity + Script Install ────────────────────────── */
+      .back {
+        display: inline-block;
+        margin-bottom: 32px;
+        font-size: 13px;
+        color: var(--dim);
+        transition: color 120ms ease;
+      }
+
+      .back:hover { color: var(--text); }
+
+      .head {
+        display: flex;
+        align-items: center;
+        gap: 13px;
+      }
+
+      .head img {
+        width: 38px;
+        height: 38px;
+        display: block;
+        flex-shrink: 0;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 30px;
+        font-weight: 700;
+        letter-spacing: -0.032em;
+        line-height: 1;
+      }
+
+      .install {
+        margin-top: 28px;
+      }
+
+      .install-bar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 6px 6px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface-deep);
+      }
+
+      .install-cmd {
+        flex: 1;
+        min-width: 0;
+        overflow-x: auto;
+        white-space: nowrap;
+        font-family: var(--mono);
+        font-size: 12.5px;
+        color: #e4e9f2;
+        scrollbar-width: none;
+      }
+      .install-cmd::-webkit-scrollbar { display: none; }
+
+      .btn-copy {
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 13px;
+        border-radius: 7px;
+        border: 0;
+        background: var(--text);
+        color: var(--bg);
+        font: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 120ms ease, transform 80ms ease;
+      }
+
+      .btn-copy svg {
+        width: 14px;
+        height: 14px;
+        display: block;
+        flex-shrink: 0;
+      }
+
+      .btn-copy .icon-check { display: none; }
+      .btn-copy.copied .icon-copy { display: none; }
+      .btn-copy.copied .icon-check { display: block; }
+
+      .btn-copy:hover { background: #ffffff; }
+      .btn-copy:active { transform: translateY(1px); }
+      .btn-copy.copied {
+        background: var(--teal);
+        color: #05211e;
+      }
+
+      .install-note {
+        margin: 10px 0 0;
+        font-size: 13px;
+        color: var(--dim);
+      }
+
+      /* ── Unit 2: Packages (hairline rows, zero nested cards) ─────────────── */
+      .packages {
+        margin-top: 72px;
+      }
+
+      .section-label {
+        margin: 0 0 12px;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--dim);
+      }
+
+      .pkg-list {
+        border-top: 1px solid var(--border);
+      }
+
+      .pkg-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 16px 0;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .pkg-info {
+        min-width: 0;
+      }
+
+      .pkg-name {
+        font-weight: 600;
+        color: var(--text);
+        letter-spacing: -0.01em;
+      }
+
+      .pkg-distros {
+        margin-top: 2px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .pkg-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+
+      .pkg-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 6px 11px;
+        border-radius: 7px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface-deep);
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--text);
+        white-space: nowrap;
+        transition: background 120ms ease, border-color 120ms ease;
+      }
+
+      .pkg-link:hover {
+        background: var(--surface);
+        border-color: rgba(255, 255, 255, 0.28);
+      }
+
+      .pkg-link:focus-visible {
+        outline: 2px solid var(--teal);
+        outline-offset: 2px;
+      }
+
+      .pkg-link .dl-icon {
+        width: 13px;
+        height: 13px;
+        display: block;
+        color: var(--muted);
+        transition: color 120ms ease;
+      }
+
+      .pkg-link:hover .dl-icon {
+        color: var(--text);
+      }
+
+      .pkg-footnote {
+        margin: 14px 0 0;
+        font-size: 13px;
+        color: var(--dim);
+      }
+
+      .pkg-footnote a {
+        color: var(--muted);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+        padding-bottom: 1px;
+        transition: color 120ms ease, border-color 120ms ease;
+      }
+
+      .pkg-footnote a:hover {
+        color: var(--text);
+        border-color: var(--text);
+      }
+
+      /* ── Footer ──────────────────────────────────────────────────────────── */
+      footer {
+        margin-top: 64px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+        color: var(--dim);
+      }
+
+      footer a { color: var(--muted); }
+      footer a:hover { color: var(--text); }
+
+      @media (max-width: 540px) {
+        .wrap { padding: 32px 20px 36px; }
+        .packages { margin-top: 52px; }
+        footer { margin-top: 44px; }
+        .pkg-row {
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 10px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <main>
+        <a class="back" href="index.html">← Talkist</a>
+
+        <div class="head">
+          <img src="icon.png" alt="Talkist icon" width="38" height="38" />
+          <h1>Talkist for Linux</h1>
+        </div>
+
+        <div class="install">
+          <div class="install-bar">
+            <code class="install-cmd" id="install-cmd">curl -fsSL https://danieldelaney.net/talkist/install.sh | sh</code>
+            <button class="btn-copy" id="copy-btn" type="button">
+              <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+          <p class="install-note">
+            Picks .deb, .rpm, or Flatpak automatically and verifies the checksum.
+          </p>
+        </div>
+
+        <section class="packages" aria-labelledby="packages-heading">
+          <h2 class="section-label" id="packages-heading">Packages</h2>
+
+          <div class="pkg-list">
+            <div class="pkg-row">
+              <div class="pkg-info">
+                <div class="pkg-name">.deb</div>
+                <div class="pkg-distros">Debian 13+, Ubuntu 24.04+</div>
+              </div>
+              <div class="pkg-actions">
+                <a
+                  class="pkg-link"
+                  data-asset="deb-amd64"
+                  href="https://github.com/danieldelaney/talkist/releases/download/v1.0.0/talkist_1.0.0_amd64.deb"
+                >x86_64 <svg class="dl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></a>
+                <a
+                  class="pkg-link"
+                  data-asset="deb-arm64"
+                  href="https://github.com/danieldelaney/talkist/releases/download/v1.0.0/talkist_1.0.0_arm64.deb"
+                >ARM64 <svg class="dl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></a>
+              </div>
+            </div>
+
+            <div class="pkg-row">
+              <div class="pkg-info">
+                <div class="pkg-name">.rpm</div>
+                <div class="pkg-distros">Fedora</div>
+              </div>
+              <div class="pkg-actions">
+                <a
+                  class="pkg-link"
+                  data-asset="rpm-x86_64"
+                  href="https://github.com/danieldelaney/talkist/releases/download/v1.0.0/talkist-1.0.0-1.x86_64.rpm"
+                >x86_64 <svg class="dl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></a>
+                <a
+                  class="pkg-link"
+                  data-asset="rpm-aarch64"
+                  href="https://github.com/danieldelaney/talkist/releases/download/v1.0.0/talkist-1.0.0-1.aarch64.rpm"
+                >ARM64 <svg class="dl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></a>
+              </div>
+            </div>
+
+            <div class="pkg-row">
+              <div class="pkg-info">
+                <div class="pkg-name">Flatpak</div>
+                <div class="pkg-distros">Any other distro (requires Flathub)</div>
+              </div>
+              <div class="pkg-actions">
+                <a
+                  class="pkg-link"
+                  data-asset="flatpak-x86_64"
+                  href="https://github.com/danieldelaney/talkist/releases/download/v1.0.0/talkist-1.0.0-x86_64.flatpak"
+                >x86_64 <svg class="dl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></a>
+                <a
+                  class="pkg-link"
+                  data-asset="flatpak-aarch64"
+                  href="https://github.com/danieldelaney/talkist/releases/download/v1.0.0/talkist-1.0.0-aarch64.flatpak"
+                >ARM64 <svg class="dl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></a>
+              </div>
+            </div>
+          </div>
+
+          <p class="pkg-footnote">
+            <a href="https://github.com/danieldelaney/talkist/releases/latest">All releases &amp; signatures</a>
+          </p>
+        </section>
+      </main>
+
+      <footer>
+        <span>Built by <a href="https://danieldelaney.net">Daniel De Laney</a></span>
+        <a href="https://github.com/danieldelaney/talkist">GitHub</a>
+      </footer>
+    </div>
+
+    <script>
+      const copyBtn = document.getElementById("copy-btn");
+      const copyLabel = copyBtn.querySelector(".copy-label");
+      const installCmd = document.getElementById("install-cmd").textContent;
+      let copyTimer = null;
+
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(installCmd);
+          copyLabel.textContent = "Copied";
+          copyBtn.classList.add("copied");
+          clearTimeout(copyTimer);
+          copyTimer = setTimeout(() => {
+            copyLabel.textContent = "Copy";
+            copyBtn.classList.remove("copied");
+          }, 1800);
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(document.getElementById("install-cmd"));
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      });
+
+      const assetMatchers = {
+        "deb-amd64": /^talkist_.*_amd64\.deb$/,
+        "deb-arm64": /^talkist_.*_arm64\.deb$/,
+        "rpm-x86_64": /^talkist-.*\.x86_64\.rpm$/,
+        "rpm-aarch64": /^talkist-.*\.aarch64\.rpm$/,
+        "flatpak-x86_64": /^talkist-.*-x86_64\.flatpak$/,
+        "flatpak-aarch64": /^talkist-.*-aarch64\.flatpak$/,
+      };
+
+      fetch("https://api.github.com/repos/danieldelaney/talkist/releases/latest", {
+        headers: { Accept: "application/vnd.github+json" },
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((release) => {
+          if (!release || !Array.isArray(release.assets)) return;
+          for (const [key, pattern] of Object.entries(assetMatchers)) {
+            const asset = release.assets.find((a) => pattern.test(a.name));
+            const el = document.querySelector(`[data-asset="${key}"]`);
+            if (
+              el &&
+              asset &&
+              typeof asset.browser_download_url === "string" &&
+              asset.browser_download_url.startsWith(
+                "https://github.com/danieldelaney/talkist/releases/download/"
+              )
+            ) {
+              el.href = asset.browser_download_url;
+            }
+          }
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>
