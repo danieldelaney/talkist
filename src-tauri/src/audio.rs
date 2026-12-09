@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub enum Cmd {
     Start,
     StopSend,
+    Toggle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,14 @@ pub fn spawn_actor(
                     }
                 }
                 Cmd::StopSend => stop_and_send(&mut slot, &asr_tx, &status_tx),
+                Cmd::Toggle if slot.is_some() => stop_and_send(&mut slot, &asr_tx, &status_tx),
+                Cmd::Toggle => match Recorder::start() {
+                    Ok(r) => {
+                        slot = Some(r);
+                        let _ = status_tx.send(Status::Recording);
+                    }
+                    Err(e) => eprintln!("mic start failed: {e:#}"),
+                },
             }
         }
     });

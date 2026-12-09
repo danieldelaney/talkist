@@ -1,5 +1,6 @@
 mod asr;
 mod audio;
+mod cli;
 mod config;
 mod download;
 mod paste;
@@ -7,6 +8,8 @@ mod portal;
 mod portal_hotkey;
 mod traycheck;
 mod updater;
+#[cfg(target_os = "linux")]
+mod wlr_input;
 
 use audio::{Cmd, Status};
 use config::Config;
@@ -40,12 +43,12 @@ struct TrayItems {
     start_at_login: CheckMenuItem<tauri::Wry>,
 }
 
-struct AppState {
+pub(crate) struct AppState {
     config: Mutex<Config>,
     model_dir: PathBuf,
     model: Mutex<ModelState>,
     status_tx: std::sync::mpsc::Sender<Status>,
-    cmds: Mutex<Option<std::sync::mpsc::Sender<Cmd>>>,
+    pub(crate) cmds: Mutex<Option<std::sync::mpsc::Sender<Cmd>>>,
     update: Mutex<Option<updater::UpdateManifest>>,
     update_status: Mutex<Option<(String, bool)>>,
     updating: AtomicBool,
@@ -73,6 +76,10 @@ struct UiState {
 }
 
 fn main() {
+    if let Some(code) = cli::run_from_args() {
+        std::process::exit(code);
+    }
+
     // WebKitGTK's DMABUF renderer fails on some NVIDIA/GBM setups. The small
     // Talkist windows do not benefit from GPU compositing.
     std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
@@ -133,6 +140,7 @@ fn main() {
             configure_wayland_hotkey
         ])
         .setup(move |app| {
+            cli::serve(app.handle().clone());
             if portal::session_is_wayland() {
                 let handle = app.handle().clone();
                 let wp = paste::WaylandPasteHandle::spawn(move || {

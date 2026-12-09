@@ -338,29 +338,28 @@ mod wayland {
         }
     }
 
-    /// Fallback for wlroots compositors (Sway, Hyprland, Niri) that do not
-    /// implement `org.freedesktop.portal.RemoteDesktop`. Uses `wtype` for direct
-    /// typing if installed, otherwise copies to the Wayland clipboard via `wl-copy`.
+    /// Fallback for compositors without `org.freedesktop.portal.RemoteDesktop`
+    /// (Hyprland, Sway, Niri, ...): insert through the input-method or
+    /// virtual-keyboard protocols, and leave the text on the clipboard via
+    /// `wl-copy` only if neither works.
     fn paste_wlroots_fallback(text: &str) -> Result<()> {
-        if let Ok(status) = Command::new("wtype").args(["--", text]).status() {
-            if status.success() {
+        match crate::wlr_input::insert_text(text) {
+            Ok(method) => {
+                eprintln!("inserted transcript via {method:?}");
                 return Ok(());
             }
+            Err(e) => eprintln!("direct text insertion failed: {e:#}"),
         }
         if let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
             if child.wait().map(|s| s.success()).unwrap_or(false) {
-                eprintln!(
-                    "RemoteDesktop portal unavailable; copied transcript to clipboard (install wtype for direct typing)"
-                );
+                eprintln!("copied transcript to the clipboard instead");
                 return Ok(());
             }
         }
-        Err(anyhow!(
-            "RemoteDesktop portal unavailable and neither wtype nor wl-copy is installed"
-        ))
+        Err(anyhow!("cannot insert text and wl-copy is not installed"))
     }
 
     #[proxy(
@@ -669,7 +668,7 @@ mod wayland {
 
             // Probe whether this compositor implements RemoteDesktop keyboard
             // input (GNOME, KDE) vs. wlroots (Sway, Hyprland) where we should
-            // fall back to wtype/wl-copy without showing a broken permission row.
+            // fall back to wlr_input without showing a broken permission row.
             let supported = rd
                 .available_device_types()
                 .await
@@ -677,7 +676,7 @@ mod wayland {
                 .unwrap_or(false);
             status.portal_supported.store(supported, Ordering::Relaxed);
             if !supported {
-                eprintln!("RemoteDesktop portal keyboard input unavailable; will use wtype/wl-copy fallback");
+                eprintln!("RemoteDesktop portal keyboard input unavailable; will use input-method/virtual-keyboard fallback");
                 status.authorized.store(true, Ordering::Relaxed);
                 notify();
                 return Ok(());
