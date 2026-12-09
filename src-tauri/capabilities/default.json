@@ -2,6 +2,6 @@
   "$schema": "gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "default permissions for Talkist windows",
-  "windows": ["settings"],
+  "windows": ["settings", "menu"],
   "permissions": ["core:default"]
 }

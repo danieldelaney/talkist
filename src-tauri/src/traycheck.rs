@@ -53,7 +53,8 @@ pub fn ensure_tray_support() {
         .output();
 }
 
-fn watcher_present() -> bool {
+/// True when a StatusNotifier host is running, so the tray icon is visible.
+pub fn watcher_present() -> bool {
     Command::new("busctl")
         .args(["--user", "list"])
         .output()

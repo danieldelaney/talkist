@@ -13,6 +13,15 @@
   per-transcript keymap as fallback, `wl-copy` last. Replaces wtype.
 - `audio.rs`: `Cmd::Toggle`.
 
+- Tray-less mode (`AppState.windowed`, no StatusNotifierWatcher at launch):
+  the tray menu is shown as a window (`dist/menu.html`), built from the same
+  `menu_entries()` list as the tray; clicks go through `handle_menu_action`.
+  Closing hides it; running `talkist` again shows it; Quit quits.
+- On Hyprland, "Start at login" writes `hl.on("hyprland.start", ...)` into
+  talkist.lua (Hyprland ignores XDG autostart unless uwsm runs it), and the
+  Hotkey row shows the key bound there. `talkist bind` refreshes the running
+  app over the socket.
+
 ## Verified (nested Hyprland 0.57.2 and headless Sway)
 - Input-method path into foot: Unicode intact.
 - Virtual-keyboard path into GTK with text-input disabled: Unicode + Return.
@@ -23,12 +32,21 @@
 ## Findings
 - **Hyprland 0.57 reads only `hyprland.lua`** — `hyprland.conf` is ignored
   entirely. Lua bind API: `hl.bind("SUPER + slash", hl.dsp.exec_cmd(cmd), { release = true })`.
-- **Bug: combo released modifier-first never fires the release bind** →
-  recording stays on. `ignore_mods = true` on the release bind did not fix it
-  in the nested test (test may have been confounded by a stuck virtual
-  modifier). Needs a real keyboard.
-- A bare `F9` bind did not fire from a virtual keyboard in the nested
-  session, while SUPER+V and SUPER+/ did. Possibly a test artefact.
+- **Combo released modifier-first: Hyprland fires no release bind at all**
+  (confirmed on a real keyboard, 0.57.2). `ignore_mods`, bare-key release,
+  and Super_L / SUPER+Super_L release binds all stay silent. hyprctl exposes
+  no modifier state to poll. Mitigation (done): press bind sends `toggle`, so
+  one more tap ends the stuck recording and inserts the text.
+- **XWayland ignores keymaps uploaded by a virtual keyboard** (tested with
+  delays up to 1s): it reads keycodes with the seat layout, so the old
+  private-keymap typing produced digits. Now the virtual keyboard types with
+  the seat's own keymap (xkbcommon lookup of keycode + Shift/AltGr);
+  only characters the layout lacks use a private keymap, and those are
+  dropped in XWayland apps (é on a US layout). Verified: GTK under XWayland
+  gets all ASCII; native GTK without text-input gets Unicode too.
+- Debug builds have `talkist __type <text>` to exercise insertion directly.
+- Bare `F9` and `\` binds work on a real session (nested failure was an
+  artefact). Real-session dictation goes through the InputMethod path.
 - Every CLI call prints `onnxruntime cpuid_info warning: Unknown CPU vendor`
   on Asahi (static init in the linked onnxruntime, before `main`).
 
@@ -43,8 +61,9 @@
    XWayland app (virtual-keyboard path).
 
 ## Open TODOs
-- Fix modifier-first release (or app-side safety: auto-stop on timeout;
-  recommend single keys like F9 / Control_R).
+- Menu window comes out ~287px tall whatever height is requested (empty
+  space under Quit); find the minimum-size source.
+- Hotkey row on Hyprland opens the settings window, which can't rebind yet.
 - Silence/avoid the onnxruntime warning for CLI invocations.
 - Docs: Linux install page section for Hyprland/Sway (binds, `exec-once`).
 - Consider skipping the GlobalShortcuts portal on Hyprland (its

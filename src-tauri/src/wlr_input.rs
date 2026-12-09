@@ -7,8 +7,12 @@
 //    goes through intact. Works in apps that implement text-input-v3 (GTK,
 //    Qt, Firefox, Chromium/Electron on native Wayland, foot, ...).
 // 2. zwp_virtual_keyboard_v1: for apps without text-input (XWayland,
-//    most terminals), type the text with a private keymap that holds exactly
-//    the characters needed, uploaded once per transcript.
+//    most terminals), type the text as key presses. Characters the seat's
+//    own keymap can produce are typed with that keymap: XWayland never picks
+//    up a keymap uploaded by a virtual keyboard and reads keycodes with the
+//    seat's layout. Characters the layout lacks are typed with a private
+//    keymap holding exactly those characters; native Wayland clients honour
+//    it, XWayland ones do not.
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
@@ -16,7 +20,10 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::{wl_registry, wl_seat};
+use std::os::fd::OwnedFd;
+use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
+use wayland_client::{Proxy, WEnum};
+use xkbcommon::xkb;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
@@ -45,6 +52,14 @@ struct State {
     active: bool,
     done_count: u32,
     unavailable: bool,
+    seat_keymap: Option<(OwnedFd, u32)>,
+}
+
+/// The seat's keymap as text, and how to type each character it can produce:
+/// evdev keycode plus the modifier mask to hold.
+struct SeatKeymap {
+    text: String,
+    keys: HashMap<char, (u32, u32)>,
 }
 
 /// Insert `text` at the cursor of the focused window.
@@ -124,15 +139,51 @@ fn type_via_virtual_keyboard(
     state: &mut State,
     text: &str,
 ) -> Result<()> {
+    let seat_km = match seat_keymap(seat, queue, qh, state) {
+        Ok(km) => km,
+        Err(e) => {
+            eprintln!("cannot read the seat keymap, typing with a private one: {e:#}");
+            None
+        }
+    };
+    let in_seat = |c: &char| seat_km.as_ref().is_some_and(|km| km.keys.contains_key(c));
+
     let vk = mgr.create_virtual_keyboard(seat, qh, ());
     let start = Instant::now();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        // Gather a run of text whose distinct characters fit one keymap.
+        if let (Some(km), true) = (&seat_km, in_seat(&chars[i])) {
+            let j = (i..chars.len()).find(|&j| !in_seat(&chars[j])).unwrap_or(chars.len());
+            let file = keymap_file(&km.text)?;
+            vk.keymap(1, file.as_fd(), km.text.len() as u32 + 1);
+            let mut mods = 0;
+            for (n, c) in chars[i..j].iter().enumerate() {
+                let (code, want) = km.keys[c];
+                if want != mods {
+                    vk.modifiers(want, 0, 0, 0);
+                    mods = want;
+                }
+                let t = start.elapsed().as_millis() as u32;
+                vk.key(t, code, 1);
+                vk.key(t, code, 0);
+                if n % 32 == 31 {
+                    queue.roundtrip(state)?;
+                }
+            }
+            if mods != 0 {
+                vk.modifiers(0, 0, 0, 0);
+            }
+            queue.roundtrip(state)?;
+            i = j;
+            continue;
+        }
+
+        // A run of characters the seat keymap lacks, whose distinct
+        // characters fit one private keymap.
         let mut codes: HashMap<char, u32> = HashMap::new();
         let mut j = i;
-        while j < chars.len() {
+        while j < chars.len() && !in_seat(&chars[j]) {
             let c = chars[j];
             if !codes.contains_key(&c) {
                 if codes.len() == KEYMAP_CHARS {
@@ -165,6 +216,75 @@ fn type_via_virtual_keyboard(
     vk.destroy();
     queue.roundtrip(state)?;
     Ok(())
+}
+
+/// Fetch the seat's current keymap (sent on every new wl_keyboard).
+fn seat_keymap(
+    seat: &wl_seat::WlSeat,
+    queue: &mut EventQueue<State>,
+    qh: &QueueHandle<State>,
+    state: &mut State,
+) -> Result<Option<SeatKeymap>> {
+    let kb = seat.get_keyboard(qh, ());
+    queue.roundtrip(state)?;
+    if kb.version() >= 3 {
+        kb.release();
+    }
+    let Some((fd, size)) = state.seat_keymap.take() else {
+        return Ok(None);
+    };
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    // Safety: the fd and size come straight from the wl_keyboard keymap event.
+    let keymap = unsafe {
+        xkb::Keymap::new_from_fd(
+            &ctx,
+            fd,
+            size as usize,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+    }
+    .context("cannot map the seat keymap")?
+    .ok_or_else(|| anyhow!("cannot compile the seat keymap"))?;
+    Ok(Some(SeatKeymap {
+        text: keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+        keys: typeable_chars(&keymap),
+    }))
+}
+
+/// Map each character the keymap's first layout produces to the evdev
+/// keycode and modifier mask that type it, preferring fewer modifiers and
+/// lower keycodes (main block over keypad).
+fn typeable_chars(keymap: &xkb::Keymap) -> HashMap<char, (u32, u32)> {
+    let bit = |name: &str| match keymap.mod_get_index(name) {
+        xkb::MOD_INVALID => None,
+        i => Some(1u32 << i),
+    };
+    let shift = bit(xkb::MOD_NAME_SHIFT);
+    let level3 = bit("Mod5");
+    let mut combos = vec![0];
+    combos.extend(shift);
+    combos.extend(level3);
+    if let (Some(s), Some(l)) = (shift, level3) {
+        combos.push(s | l);
+    }
+
+    let mut keys = HashMap::new();
+    let (min, max) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
+    for mods in combos {
+        let mut st = xkb::State::new(keymap);
+        st.update_mask(mods, 0, 0, 0, 0, 0);
+        for code in min.max(8)..=max {
+            let Some(c) = char::from_u32(st.key_get_utf32(code.into())) else {
+                continue;
+            };
+            let c = if c == '\r' { '\n' } else { c };
+            if c == '\n' || c == '\t' || !c.is_control() {
+                keys.entry(c).or_insert((code - 8, mods));
+            }
+        }
+    }
+    keys
 }
 
 fn keysym_name(c: char) -> String {
@@ -247,6 +367,23 @@ impl Dispatch<ZwpInputMethodV2, ()> for State {
     }
 }
 
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Keymap { format, fd, size } = event {
+            if format == WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) {
+                state.seat_keymap = Some((fd, size));
+            }
+        }
+    }
+}
+
 wayland_client::delegate_noop!(State: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(State: ZwpInputMethodManagerV2);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
@@ -270,5 +407,20 @@ mod tests {
         assert!(km.contains("key <K2> {[ U002F ]};"));
         assert!(km.contains("key <K3> {[ U00E9 ]};"));
         assert!(km.contains("key <K4> {[ Return ]};"));
+    }
+
+    #[test]
+    fn finds_us_layout_keys() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let km = xkb::Keymap::new_from_names(&ctx, "", "", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .expect("us keymap");
+        let keys = typeable_chars(&km);
+        let shift = 1 << km.mod_get_index(xkb::MOD_NAME_SHIFT);
+        assert_eq!(keys[&'a'], (30, 0)); // KEY_A
+        assert_eq!(keys[&'A'], (30, shift));
+        assert_eq!(keys[&'1'], (2, 0)); // main row, not keypad
+        assert_eq!(keys[&'!'], (2, shift));
+        assert_eq!(keys[&'\n'], (28, 0)); // KEY_ENTER
+        assert!(!keys.contains_key(&'é'));
     }
 }

@@ -33,6 +33,7 @@ async-channel = "2"
 futures-util = "0.3"
 wayland-client = "0.31"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+xkbcommon = "0.9"
 
 [[bin]]
 name = "asr-check"

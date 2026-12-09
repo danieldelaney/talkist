@@ -36,11 +36,26 @@ struct ModelState {
     error_detail: Option<String>,
 }
 
+/// One row of the app menu. The same list builds the tray menu and, with no
+/// tray host, the menu window. `id` "separator" is a separator.
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MenuEntry {
+    id: &'static str,
+    label: String,
+    enabled: bool,
+    checked: Option<bool>,
+}
+
+enum TrayItem {
+    Plain(MenuItem<tauri::Wry>),
+    Check(CheckMenuItem<tauri::Wry>),
+    Separator(PredefinedMenuItem<tauri::Wry>),
+}
+
 struct TrayItems {
-    status: Option<MenuItem<tauri::Wry>>,
-    update: Option<MenuItem<tauri::Wry>>,
-    hotkey: MenuItem<tauri::Wry>,
-    start_at_login: CheckMenuItem<tauri::Wry>,
+    entries: Vec<MenuEntry>,
+    items: Vec<TrayItem>,
 }
 
 pub(crate) struct AppState {
@@ -57,6 +72,9 @@ pub(crate) struct AppState {
     portal: std::sync::OnceLock<portal_hotkey::PortalHandle>,
     wayland_paster: std::sync::OnceLock<paste::WaylandPasteHandle>,
     tray_items: Mutex<Option<TrayItems>>,
+    /// No tray host (e.g. Hyprland without a bar): the tray menu is shown as
+    /// a window instead.
+    windowed: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -91,13 +109,19 @@ fn main() {
         std::process::exit(1);
     });
     traycheck::ensure_tray_support();
+    let windowed = !traycheck::watcher_present();
 
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     let files_ready = download::model_ready(&model_dir);
 
     let mut builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
         |app, _args, _cwd| {
-            if !is_fully_ready(app) {
+            if app.state::<AppState>().windowed {
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let _ = show_menu_window(&h);
+                });
+            } else if !is_fully_ready(app) {
                 present_settings_window(app);
             } else if let Some(portal) = app.state::<AppState>().portal.get() {
                 portal.send(portal_hotkey::PortalMsg::Configure);
@@ -129,6 +153,7 @@ fn main() {
             portal: std::sync::OnceLock::new(),
             wayland_paster: std::sync::OnceLock::new(),
             tray_items: Mutex::new(None),
+            windowed,
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -137,7 +162,9 @@ fn main() {
             set_hotkey,
             begin_hotkey_capture,
             cancel_hotkey_capture,
-            configure_wayland_hotkey
+            configure_wayland_hotkey,
+            get_menu,
+            menu_action
         ])
         .setup(move |app| {
             cli::serve(app.handle().clone());
@@ -150,19 +177,7 @@ fn main() {
                 let _ = app.state::<AppState>().wayland_paster.set(wp);
             }
 
-            let initial_status = if files_ready {
-                Some("Loading speech model…")
-            } else {
-                Some("Downloading speech model…")
-            };
-            let start_at_login = app.state::<AppState>().config.lock().unwrap().start_at_login;
-            let (menu, items) = build_tray_menu(
-                app.handle(),
-                "Finish Setup…",
-                start_at_login,
-                initial_status,
-                None,
-            )?;
+            let (menu, items) = build_tray_menu(app.handle(), &menu_entries(app.handle()))?;
             *app.state::<AppState>().tray_items.lock().unwrap() = Some(items);
 
             let initial_icon = if files_ready {
@@ -180,26 +195,7 @@ fn main() {
                 })
                 .menu(&menu)
                 .show_menu_on_left_click(true)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "update" => updater::start_install(app.clone()),
-                    "hotkey" => {
-                        if !is_fully_ready(app) {
-                            let _ = present_settings_window_from_menu(app);
-                        } else if let Some(portal) = app.state::<AppState>().portal.get() {
-                            portal.send(portal_hotkey::PortalMsg::Configure);
-                        } else {
-                            let _ = present_settings_window_from_menu(app);
-                        }
-                    }
-                    "start_at_login" => toggle_start_at_login(app),
-                    "quit" => {
-                        app.state::<AppState>()
-                            .quitting
-                            .store(true, Ordering::Relaxed);
-                        app.exit(0);
-                    }
-                    _ => {}
-                });
+                .on_menu_event(|app, event| handle_menu_action(app, event.id().as_ref()));
             // Inside Flatpak, /tmp and $XDG_RUNTIME_DIR/tray-icon are isolated
             // from the host shell; write tray icons into $XDG_CACHE_HOME where
             // both the sandbox and host GNOME/KDE see the exact same path.
@@ -222,6 +218,9 @@ fn main() {
             }
             if !files_ready || needs_paste {
                 let _ = show_settings_window_now(app.handle());
+            }
+            if windowed {
+                let _ = show_menu_window(app.handle());
             }
             Ok(())
         })
@@ -432,123 +431,149 @@ fn register_startup_hotkey(app: &AppHandle, configured: &str) {
     }
 }
 
-fn build_tray_menu(
-    app: &AppHandle,
-    primary_label: &str,
-    start_at_login: bool,
-    status_text: Option<&str>,
-    update_line: Option<(&str, bool)>,
-) -> tauri::Result<(Menu<tauri::Wry>, TrayItems)> {
-    let version_item = MenuItem::with_id(
-        app,
-        "version",
-        format!("Talkist {}", env!("CARGO_PKG_VERSION")),
-        false,
-        None::<&str>,
-    )?;
-    let status_item = match status_text {
-        Some(text) => Some(MenuItem::with_id(app, "status", text, false, None::<&str>)?),
-        None => None,
-    };
-    let update_item = match update_line {
-        Some((text, enabled)) => Some(MenuItem::with_id(
-            app,
-            "update",
-            text,
-            enabled,
-            None::<&str>,
-        )?),
-        None => None,
-    };
-    let separator = PredefinedMenuItem::separator(app)?;
-    let hotkey_item = MenuItem::with_id(app, "hotkey", primary_label, true, None::<&str>)?;
-    let login_item = CheckMenuItem::with_id(
-        app,
-        "start_at_login",
-        "Start at login",
-        true,
-        start_at_login,
-        None::<&str>,
-    )?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-
-    let mut entries: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&version_item];
-    if let Some(ref item) = status_item {
-        entries.push(item);
-    }
-    if let Some(ref item) = update_item {
-        entries.push(item);
-    }
-    entries.push(&separator);
-    entries.push(&hotkey_item);
-    entries.push(&login_item);
-    entries.push(&quit_item);
-
-    let menu = Menu::with_items(app, &entries)?;
-    Ok((
-        menu,
-        TrayItems {
-            status: status_item,
-            update: update_item,
-            hotkey: hotkey_item,
-            start_at_login: login_item,
-        },
-    ))
-}
-
-fn sync_tray_menu(app: &AppHandle) {
+fn menu_entries(app: &AppHandle) -> Vec<MenuEntry> {
     let state = app.state::<AppState>();
     let model = state.model.lock().unwrap().clone();
-    let start_at_login = state.config.lock().unwrap().start_at_login;
-    let update_line = state.update_status.lock().unwrap().clone();
-
-    let status_line = if let Some(status) = model.status_text {
-        Some(status)
-    } else {
-        model.error_text.map(|err| format!("Setup error: {err}"))
+    let update = state.update_status.lock().unwrap().clone();
+    let entry = |id, label: String, enabled| MenuEntry {
+        id,
+        label,
+        enabled,
+        checked: None,
     };
-    let primary_label = if !is_fully_ready(app) {
+
+    let status = model
+        .status_text
+        .or_else(|| model.error_text.map(|err| format!("Setup error: {err}")))
+        .or_else(|| (!model.ready).then(|| "Loading speech model…".to_string()));
+    let hotkey = if !is_fully_ready(app) {
         "Finish Setup…".to_string()
     } else {
         format!("Hotkey: {}", current_hotkey_display(app))
     };
 
-    let want_status = status_line.is_some();
-    let want_update = update_line.is_some();
+    let mut entries = vec![entry(
+        "version",
+        format!("Talkist {}", env!("CARGO_PKG_VERSION")),
+        false,
+    )];
+    if let Some(text) = status {
+        entries.push(entry("status", text, false));
+    }
+    if let Some((text, enabled)) = update {
+        entries.push(entry("update", text, enabled));
+    }
+    entries.push(entry("separator", String::new(), false));
+    entries.push(entry("hotkey", hotkey, true));
+    entries.push(MenuEntry {
+        id: "start_at_login",
+        label: "Start at login".into(),
+        enabled: true,
+        checked: Some(start_at_login_state(&state)),
+    });
+    entries.push(entry("quit", "Quit".into(), true));
+    entries
+}
 
-    let updated_in_place = {
-        let guard = state.tray_items.lock().unwrap();
-        if let Some(items) = guard.as_ref() {
-            if items.status.is_some() == want_status && items.update.is_some() == want_update {
-                if let (Some(ref item), Some(ref text)) = (&items.status, &status_line) {
-                    let _ = item.set_text(text);
+fn handle_menu_action(app: &AppHandle, id: &str) {
+    match id {
+        "update" => updater::start_install(app.clone()),
+        "hotkey" => {
+            // The portal's shortcut dialog is a no-op on Hyprland.
+            let state = app.state::<AppState>();
+            let portal = state.portal.get().filter(|_| !cli::is_hyprland());
+            match portal {
+                Some(portal) if is_fully_ready(app) => {
+                    portal.send(portal_hotkey::PortalMsg::Configure)
                 }
-                if let (Some(ref item), Some((ref text, enabled))) = (&items.update, &update_line) {
-                    let _ = item.set_text(text);
-                    let _ = item.set_enabled(*enabled);
+                _ => {
+                    let _ = present_settings_window_from_menu(app);
                 }
-                let _ = items.hotkey.set_text(&primary_label);
-                let _ = items.start_at_login.set_checked(start_at_login);
-                true
-            } else {
-                false
             }
-        } else {
-            return;
         }
-    };
+        "start_at_login" => toggle_start_at_login(app),
+        "quit" => {
+            app.state::<AppState>()
+                .quitting
+                .store(true, Ordering::Relaxed);
+            app.exit(0);
+        }
+        _ => {}
+    }
+}
 
-    if updated_in_place {
-        return;
+fn build_tray_menu(
+    app: &AppHandle,
+    entries: &[MenuEntry],
+) -> tauri::Result<(Menu<tauri::Wry>, TrayItems)> {
+    let mut items = Vec::with_capacity(entries.len());
+    for e in entries {
+        items.push(match (e.id, e.checked) {
+            ("separator", _) => TrayItem::Separator(PredefinedMenuItem::separator(app)?),
+            (_, Some(checked)) => TrayItem::Check(CheckMenuItem::with_id(
+                app, e.id, &e.label, e.enabled, checked, None::<&str>,
+            )?),
+            _ => TrayItem::Plain(MenuItem::with_id(app, e.id, &e.label, e.enabled, None::<&str>)?),
+        });
+    }
+    let refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = items
+        .iter()
+        .map(|item| -> &dyn tauri::menu::IsMenuItem<tauri::Wry> {
+            match item {
+                TrayItem::Plain(m) => m,
+                TrayItem::Check(m) => m,
+                TrayItem::Separator(m) => m,
+            }
+        })
+        .collect();
+    let menu = Menu::with_items(app, &refs)?;
+    Ok((
+        menu,
+        TrayItems {
+            entries: entries.to_vec(),
+            items,
+        },
+    ))
+}
+
+/// Refresh the tray menu and the menu window. The tray's DBusMenu is
+/// rebuilt only when rows come or go; text and state change in place.
+pub(crate) fn sync_tray_menu(app: &AppHandle) {
+    let entries = menu_entries(app);
+    let state = app.state::<AppState>();
+    if state.windowed {
+        let _ = app.emit_to("menu", "menu-state", &entries);
+        resize_menu_window(app, &entries);
     }
 
-    let Ok((menu, items)) = build_tray_menu(
-        app,
-        &primary_label,
-        start_at_login,
-        status_line.as_deref(),
-        update_line.as_ref().map(|(t, e)| (t.as_str(), *e)),
-    ) else {
+    {
+        let mut guard = state.tray_items.lock().unwrap();
+        let Some(tray) = guard.as_mut() else {
+            return;
+        };
+        if tray.entries.iter().map(|e| e.id).eq(entries.iter().map(|e| e.id)) {
+            for ((item, old), new) in tray.items.iter().zip(&tray.entries).zip(&entries) {
+                if old == new {
+                    continue;
+                }
+                match item {
+                    TrayItem::Plain(m) => {
+                        let _ = m.set_text(&new.label);
+                        let _ = m.set_enabled(new.enabled);
+                    }
+                    TrayItem::Check(m) => {
+                        let _ = m.set_text(&new.label);
+                        let _ = m.set_checked(new.checked.unwrap_or(false));
+                    }
+                    TrayItem::Separator(_) => {}
+                }
+            }
+            tray.entries = entries;
+            return;
+        }
+    }
+
+    let Ok((menu, items)) = build_tray_menu(app, &entries) else {
         return;
     };
     if let Some(tray) = app.tray_by_id("main") {
@@ -556,6 +581,46 @@ fn sync_tray_menu(app: &AppHandle) {
             *state.tray_items.lock().unwrap() = Some(items);
         }
     }
+}
+
+fn menu_window_height(entries: &[MenuEntry]) -> f64 {
+    let rows: f64 = entries
+        .iter()
+        .map(|e| if e.id == "separator" { 9.0 } else { 28.0 })
+        .sum();
+    rows + 12.0
+}
+
+fn resize_menu_window(app: &AppHandle, entries: &[MenuEntry]) {
+    if let Some(window) = app.get_webview_window("menu") {
+        let _ = window.set_size(tauri::LogicalSize::new(240.0, menu_window_height(entries)));
+    }
+}
+
+/// With no tray host, the tray menu as a window.
+fn show_menu_window(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("menu") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let entries = menu_entries(app);
+    let window = WebviewWindowBuilder::new(app, "menu", WebviewUrl::App("menu.html".into()))
+        .title("Talkist")
+        .inner_size(240.0, menu_window_height(&entries))
+        .resizable(false)
+        .center()
+        .build()?;
+    // Closing hides it; Talkist keeps running. Running `talkist` again shows
+    // it, and its Quit row quits.
+    let w = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = w.hide();
+        }
+    });
+    Ok(())
 }
 
 pub fn format_hotkey_display(raw: &str) -> String {
@@ -591,7 +656,9 @@ pub fn format_hotkey_display(raw: &str) -> String {
 
 fn current_hotkey_raw(app: &AppHandle) -> String {
     let state = app.state::<AppState>();
-    if let Some(portal) = state.portal.get() {
+    if let Some(bound) = cli::hypr_bound_key() {
+        bound
+    } else if let Some(portal) = state.portal.get() {
         portal.display()
     } else {
         state.config.lock().unwrap().hotkey.clone()
@@ -679,23 +746,24 @@ pub fn set_tray_update_status(app: &AppHandle, text: &str, enabled: bool) {
     sync_tray_menu(app);
 }
 
+/// On Hyprland the truth is its config (it ignores XDG autostart).
+fn start_at_login_state(state: &AppState) -> bool {
+    cli::hypr_autostart_enabled().unwrap_or_else(|| state.config.lock().unwrap().start_at_login)
+}
+
 fn toggle_start_at_login(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let target = !state.config.lock().unwrap().start_at_login;
-    let final_state = match apply_start_at_login(&state, target) {
-        Ok(()) => target,
-        Err(e) => {
-            eprintln!("failed to update start at login: {e}");
-            !target
-        }
-    };
-    let guard = state.tray_items.lock().unwrap();
-    if let Some(items) = guard.as_ref() {
-        let _ = items.start_at_login.set_checked(final_state);
+    let target = !start_at_login_state(&state);
+    if let Err(e) = apply_start_at_login(&state, target) {
+        eprintln!("failed to update start at login: {e}");
     }
+    sync_tray_menu(app);
 }
 
 fn apply_start_at_login(state: &AppState, enabled: bool) -> Result<(), String> {
+    if cli::hypr_autostart_enabled().is_some() {
+        cli::set_hypr_autostart(enabled)?;
+    }
     if portal::is_flatpak() {
         portal::request_background_autostart(enabled).map_err(|e| format!("{e:#}"))?;
     } else {
@@ -911,6 +979,16 @@ fn suppress_caps_lock() {}
 #[tauri::command]
 fn get_state(app: AppHandle) -> UiState {
     build_ui_state(&app)
+}
+
+#[tauri::command]
+fn get_menu(app: AppHandle) -> Vec<MenuEntry> {
+    menu_entries(&app)
+}
+
+#[tauri::command]
+fn menu_action(app: AppHandle, id: String) {
+    handle_menu_action(&app, &id);
 }
 
 #[tauri::command]
