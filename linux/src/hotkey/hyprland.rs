@@ -1,189 +1,11 @@
-// Command-line control of a running Talkist, for compositors where the app
-// cannot own a global hotkey (Hyprland, Sway, Niri, ...): the compositor runs
-// `talkist toggle` on key press and `talkist stop` on release.
-// (toggle, not start: Hyprland drops the release when the modifier is let
-// go first, so a second press must be able to end a stuck recording)
+// Hyprland key binding & autostart configuration.
 //
-// Commands reach the running instance over a Unix socket in the runtime dir,
-// before any GTK/Tauri initialisation, so a key press costs a few ms rather
-// than a second app launch.
-
-use crate::audio::Cmd;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::time::Duration;
-use tauri::{AppHandle, Manager};
-
-const USAGE: &str = "\
-Usage: talkist [COMMAND]
-
-With no command, launches Talkist (or shows it if it is already running).
-
-Commands:
-  start         Start recording
-  stop          Stop recording and insert the transcript
-  toggle        Start or stop recording
-  bind [KEY]    Hyprland: hold KEY to talk (e.g. F9, SUPER+/, Control_R).
-                With no KEY, show the current binding.
-  unbind        Hyprland: remove the binding
-  help          Show this help
-
-Other compositors: bind key press to `talkist toggle` and key release to
-`talkist stop`. Sway example:
-  bindsym --no-repeat F9 exec talkist toggle
-  bindsym --release F9 exec talkist stop";
-
-/// Handle command-line arguments. Returns `Some(exit_code)` when the process
-/// should exit instead of launching the app.
-pub fn run_from_args() -> Option<i32> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first()?;
-    let code = match first.as_str() {
-        "start" | "stop" | "toggle" => send(first),
-        "bind" => bind(args.get(1).map(String::as_str)),
-        "unbind" => unbind(),
-        #[cfg(debug_assertions)]
-        "__type" => match crate::wlr_input::insert_text(&args[1..].join(" ")) {
-            Ok(m) => {
-                eprintln!("{m:?}");
-                0
-            }
-            Err(e) => {
-                eprintln!("{e:#}");
-                1
-            }
-        },
-        "help" | "-h" | "--help" => {
-            println!("{USAGE}");
-            0
-        }
-        "-V" | "--version" => {
-            println!("talkist {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
-        other => {
-            eprintln!("talkist: unknown command {other:?}\n\n{USAGE}");
-            2
-        }
-    };
-    Some(code)
-}
-
-fn socket_path() -> Option<PathBuf> {
-    let mut dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-    if crate::portal::is_flatpak() {
-        // Shared between all sandbox instances of this app.
-        dir = dir.join("app").join("com.talkist.app");
-    }
-    Some(dir.join("talkist.sock"))
-}
-
-/// Tell a running Talkist to re-read its state, if one is running.
-fn refresh_running_app() {
-    let Some(path) = socket_path() else { return };
-    if let Ok(mut stream) = UnixStream::connect(path) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        if writeln!(stream, "refresh").is_ok() {
-            let _ = BufReader::new(stream).read_line(&mut String::new());
-        }
-    }
-}
-
-fn send(cmd: &str) -> i32 {
-    let Some(path) = socket_path() else {
-        eprintln!("talkist: XDG_RUNTIME_DIR is not set");
-        return 1;
-    };
-    let mut stream = match UnixStream::connect(&path) {
-        Ok(s) => s,
-        Err(_) => {
-            eprintln!("talkist: Talkist is not running");
-            return 1;
-        }
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    if writeln!(stream, "{cmd}").is_err() {
-        eprintln!("talkist: lost connection to Talkist");
-        return 1;
-    }
-    let mut reply = String::new();
-    let _ = BufReader::new(stream).read_line(&mut reply);
-    match reply.trim() {
-        "ok" => 0,
-        "" => {
-            eprintln!("talkist: no reply from Talkist");
-            1
-        }
-        msg => {
-            eprintln!("talkist: {msg}");
-            1
-        }
-    }
-}
-
-/// Listen for CLI commands in the running instance.
-pub fn serve(app: AppHandle) {
-    let Some(path) = socket_path() else {
-        eprintln!("XDG_RUNTIME_DIR unset; command-line control disabled");
-        return;
-    };
-    // Only one instance gets this far (single-instance plugin), so any
-    // existing socket file is stale.
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("cannot listen on {}: {e}", path.display());
-            return;
-        }
-    };
-    std::thread::Builder::new()
-        .name("cli-socket".into())
-        .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut line = String::new();
-                if BufReader::new(&stream).read_line(&mut line).is_err() {
-                    continue;
-                }
-                let reply = handle(&app, line.trim());
-                let mut stream = stream;
-                let _ = writeln!(stream, "{reply}");
-            }
-        })
-        .expect("failed to spawn the cli socket thread");
-}
-
-fn handle(app: &AppHandle, cmd: &str) -> String {
-    if cmd == "refresh" {
-        // `talkist bind` changed the Hyprland file; show the new key.
-        crate::sync_tray_menu(app);
-        crate::emit_app_state(app);
-        return "ok".into();
-    }
-    let cmd = match cmd {
-        "start" => Cmd::Start,
-        "stop" => Cmd::StopSend,
-        "toggle" => Cmd::Toggle,
-        other => return format!("unknown command {other:?}"),
-    };
-    let state = app.state::<crate::AppState>();
-    let Some(tx) = state.cmds.lock().unwrap().clone() else {
-        return "Talkist is still setting up (model not loaded yet)".into();
-    };
-    match tx.send(cmd) {
-        Ok(()) => "ok".into(),
-        Err(_) => "recorder is not running".into(),
-    }
-}
-
-// ---- Hyprland key binding ------------------------------------------------
-//
-// Hyprland 0.5x+ reads only ~/.config/hypr/hyprland.lua; older releases read
-// hyprland.conf (hyprlang). We write our binds to a separate talkist.lua /
-// talkist.conf and pull it in from the main config with one line, so the
-// user's own file is touched at most once.
+// Hyprland 0.5x+ reads `~/.config/hypr/hyprland.lua`; older releases read
+// `hyprland.conf` (hyprlang). Talkist writes its binds and autostart line to a
+// separate `talkist.lua` / `talkist.conf` and appends one include line to the
+// user's main config at most once.
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Syntax {
@@ -213,7 +35,7 @@ impl Syntax {
         }
     }
 
-    fn include_line(self, ours: &std::path::Path) -> String {
+    fn include_line(self, ours: &Path) -> String {
         match self {
             Syntax::Lua => "require(\"talkist\")".into(),
             Syntax::Conf => format!("source = {}", ours.display()),
@@ -230,9 +52,9 @@ impl Syntax {
 
     fn autostart_line(self, exe: &str) -> String {
         match self {
-            Syntax::Lua => format!(
-                "hl.on(\"hyprland.start\", function() hl.exec_cmd(\"{exe}\") end)\n"
-            ),
+            Syntax::Lua => {
+                format!("hl.on(\"hyprland.start\", function() hl.exec_cmd(\"{exe}\") end)\n")
+            }
             Syntax::Conf => format!("exec-once = {exe}\n"),
         }
     }
@@ -253,7 +75,7 @@ impl Syntax {
     }
 }
 
-pub(crate) fn is_hyprland() -> bool {
+pub fn is_hyprland() -> bool {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
 }
 
@@ -261,20 +83,19 @@ fn hypr_dir() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("hypr"))
 }
 
-/// Which config language this Hyprland reads: whichever main file exists.
-fn detect_syntax(dir: &std::path::Path) -> Option<Syntax> {
+fn detect_syntax(dir: &Path) -> Option<Syntax> {
     [Syntax::Lua, Syntax::Conf]
         .into_iter()
         .find(|s| dir.join(s.main_file()).exists())
 }
 
-struct KeySpec {
+pub struct KeySpec {
     mods: Vec<&'static str>,
     key: String,
 }
 
 impl KeySpec {
-    fn display(&self) -> String {
+    pub fn display(&self) -> String {
         let mut parts: Vec<&str> = self.mods.clone();
         parts.push(&self.key);
         parts.join("+")
@@ -282,7 +103,7 @@ impl KeySpec {
 }
 
 /// Parse "SUPER+SHIFT+/" into modifiers and an xkb keysym name ("slash").
-fn parse_key_spec(spec: &str) -> Result<KeySpec, String> {
+pub fn parse_key_spec(spec: &str) -> Result<KeySpec, String> {
     let spec = spec.trim();
     let (mods, key) = if spec == "+" {
         ("", "+")
@@ -304,7 +125,11 @@ fn parse_key_spec(spec: &str) -> Result<KeySpec, String> {
             "SHIFT" => "SHIFT",
             "CTRL" | "CONTROL" => "CTRL",
             "ALT" | "MOD1" => "ALT",
-            _ => return Err(format!("unknown modifier {m:?} (use SUPER, SHIFT, CTRL, ALT)")),
+            _ => {
+                return Err(format!(
+                    "unknown modifier {m:?} (use SUPER, SHIFT, CTRL, ALT)"
+                ))
+            }
         };
         if !out.contains(&name) {
             out.push(name);
@@ -319,7 +144,6 @@ fn parse_key_spec(spec: &str) -> Result<KeySpec, String> {
 fn keysym_for(key: &str) -> String {
     let mut chars = key.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else {
-        // Already a keysym name: F9, Control_R, XF86Launch1, space, ...
         return key.to_string();
     };
     if c.is_ascii_alphanumeric() {
@@ -368,14 +192,23 @@ fn bind_label(spec: &str) -> String {
         .join("+")
 }
 
-/// True for keys that type a character, which stop typing while bound.
 fn types_text(k: &KeySpec) -> bool {
     k.mods.is_empty()
         && (k.key.chars().count() == 1
             || matches!(
                 k.key.as_str(),
-                "slash" | "backslash" | "period" | "comma" | "semicolon" | "apostrophe"
-                    | "grave" | "minus" | "equal" | "plus" | "bracketleft" | "bracketright"
+                "slash"
+                    | "backslash"
+                    | "period"
+                    | "comma"
+                    | "semicolon"
+                    | "apostrophe"
+                    | "grave"
+                    | "minus"
+                    | "equal"
+                    | "plus"
+                    | "bracketleft"
+                    | "bracketright"
                     | "space"
             ))
 }
@@ -433,7 +266,28 @@ fn sway_lines(k: &KeySpec, exe: &str) -> String {
     )
 }
 
-fn bind(spec: Option<&str>) -> i32 {
+/// Bind `spec` in Hyprland's config and reload Hyprland (used by the native
+/// GTK keycap picker on Hyprland).
+pub fn apply_bind(spec: &str) -> Result<(), String> {
+    if crate::portal::is_flatpak() {
+        return Err("Run `talkist bind <key>` outside Flatpak".into());
+    }
+    let k = parse_key_spec(spec)?;
+    let dir = hypr_dir().ok_or("cannot find the config directory")?;
+    let syntax = detect_syntax(&dir)
+        .ok_or_else(|| format!("no hyprland.lua or hyprland.conf in {}", dir.display()))?;
+    let exe = exec_command();
+    let lines = binding_lines(syntax, &k, &exe);
+    let ours = dir.join(syntax.file_name());
+    let autostart = read_ours(syntax, &ours).1;
+    write_ours(syntax, &ours, &lines, autostart)?;
+    ensure_included(syntax, &dir.join(syntax.main_file()), &ours)?;
+    reload_hyprland();
+    Ok(())
+}
+
+/// CLI entrypoint for `talkist bind [KEY]`.
+pub fn cli_bind(spec: Option<&str>) -> i32 {
     let Some(spec) = spec else {
         show_binding();
         return 0;
@@ -467,8 +321,10 @@ fn bind(spec: Option<&str>) -> i32 {
     };
     let lines = binding_lines(syntax, &k, &exe);
     if crate::portal::is_flatpak() {
-        // The sandbox can neither write ~/.config/hypr nor run hyprctl.
-        println!("Add this to {}:\n\n{lines}", dir.join(syntax.main_file()).display());
+        println!(
+            "Add this to {}:\n\n{lines}",
+            dir.join(syntax.main_file()).display()
+        );
         return 0;
     }
 
@@ -488,8 +344,11 @@ fn bind(spec: Option<&str>) -> i32 {
         return 1;
     }
     reload_hyprland();
-    refresh_running_app();
-    println!("Bound {}: hold it to talk, release to insert the text.", k.display());
+    crate::cli::refresh_running_app();
+    println!(
+        "Bound {}: hold it to talk, release to insert the text.",
+        k.display()
+    );
     if types_text(&k) {
         println!("Note: {} no longer types in other apps while it is bound.", k.key);
     }
@@ -506,14 +365,16 @@ fn show_binding() {
             .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with(syntax.comment()))
             .map(|l| format!("  {l}"))
             .collect();
-        (!body.is_empty()).then(|| format!("Current binding ({}):\n{}", path.display(), body.join("\n")))
+        (!body.is_empty())
+            .then(|| format!("Current binding ({}):\n{}", path.display(), body.join("\n")))
     });
     println!("{}", current.unwrap_or_else(|| "No key is bound.".into()));
     println!("\nUsage: talkist bind KEY   e.g. F9, SUPER+/, Control_R");
     println!("A key bound without modifiers stops typing in other apps.");
 }
 
-fn unbind() -> i32 {
+/// CLI entrypoint for `talkist unbind`.
+pub fn cli_unbind() -> i32 {
     if !is_hyprland() {
         eprintln!("talkist unbind manages Hyprland bindings only.");
         return 1;
@@ -524,7 +385,6 @@ fn unbind() -> i32 {
     for syntax in [Syntax::Lua, Syntax::Conf] {
         let ours = dir.join(syntax.file_name());
         if ours.exists() {
-            // Keep the file so the include line in the main config stays valid.
             let autostart = read_ours(syntax, &ours).1;
             if let Err(e) = write_ours(syntax, &ours, "", autostart) {
                 eprintln!("talkist: {e}");
@@ -533,13 +393,12 @@ fn unbind() -> i32 {
         }
     }
     reload_hyprland();
-    refresh_running_app();
+    crate::cli::refresh_running_app();
     println!("Talkist key binding removed.");
     0
 }
 
-/// Our file's bind lines and whether it starts Talkist with Hyprland.
-fn read_ours(syntax: Syntax, ours: &std::path::Path) -> (String, bool) {
+fn read_ours(syntax: Syntax, ours: &Path) -> (String, bool) {
     let text = std::fs::read_to_string(ours).unwrap_or_default();
     let mut binds = String::new();
     let mut autostart = false;
@@ -557,12 +416,7 @@ fn read_ours(syntax: Syntax, ours: &std::path::Path) -> (String, bool) {
     (binds, autostart)
 }
 
-fn write_ours(
-    syntax: Syntax,
-    ours: &std::path::Path,
-    binds: &str,
-    autostart: bool,
-) -> Result<(), String> {
+fn write_ours(syntax: Syntax, ours: &Path, binds: &str, autostart: bool) -> Result<(), String> {
     let mut text = syntax.header().to_string();
     text.push_str(binds);
     if autostart {
@@ -571,9 +425,7 @@ fn write_ours(
     std::fs::write(ours, text).map_err(|e| format!("cannot write {}: {e}", ours.display()))
 }
 
-/// Whether Hyprland starts Talkist at login, or None when not on Hyprland
-/// (or in Flatpak, which cannot see the Hyprland config).
-pub fn hypr_autostart_enabled() -> Option<bool> {
+pub fn autostart_enabled() -> Option<bool> {
     if !is_hyprland() || crate::portal::is_flatpak() {
         return None;
     }
@@ -584,9 +436,7 @@ pub fn hypr_autostart_enabled() -> Option<bool> {
     Some(read_ours(syntax, &dir.join(syntax.file_name())).1)
 }
 
-/// The key bound in our Hyprland file, for display ("Not set" when none), or
-/// None when Hyprland is not in charge of the hotkey.
-pub fn hypr_bound_key() -> Option<String> {
+pub fn bound_key() -> Option<String> {
     if !is_hyprland() || crate::portal::is_flatpak() {
         return None;
     }
@@ -599,7 +449,11 @@ pub fn hypr_bound_key() -> Option<String> {
             Syntax::Lua => first.split('"').nth(1)?.to_string(),
             Syntax::Conf => {
                 let mut fields = first.split_once('=')?.1.split(',');
-                let mods = fields.next()?.split_whitespace().collect::<Vec<_>>().join("+");
+                let mods = fields
+                    .next()?
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("+");
                 format!("{mods}+{}", fields.next()?.trim())
             }
         };
@@ -608,9 +462,7 @@ pub fn hypr_bound_key() -> Option<String> {
     Some(found.unwrap_or_else(|| "Not set".into()))
 }
 
-/// Start (or stop starting) Talkist with Hyprland. XDG autostart entries are
-/// ignored by Hyprland unless something like uwsm runs them.
-pub fn set_hypr_autostart(enabled: bool) -> Result<(), String> {
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
     let dir = hypr_dir().ok_or("cannot find the config directory")?;
     let syntax = detect_syntax(&dir)
         .ok_or_else(|| format!("no hyprland.lua or hyprland.conf in {}", dir.display()))?;
@@ -620,12 +472,7 @@ pub fn set_hypr_autostart(enabled: bool) -> Result<(), String> {
     ensure_included(syntax, &dir.join(syntax.main_file()), &ours)
 }
 
-/// Append the include line to the user's main config once.
-fn ensure_included(
-    syntax: Syntax,
-    main_conf: &std::path::Path,
-    ours: &std::path::Path,
-) -> Result<(), String> {
+fn ensure_included(syntax: Syntax, main_conf: &Path, ours: &Path) -> Result<(), String> {
     let existing = std::fs::read_to_string(main_conf)
         .map_err(|e| format!("cannot read {}: {e}", main_conf.display()))?;
     if existing.lines().any(|l| syntax.is_include_line(l)) {
@@ -635,7 +482,11 @@ fn ensure_included(
         .append(true)
         .open(main_conf)
         .map_err(|e| format!("cannot update {}: {e}", main_conf.display()))?;
-    let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+    let sep = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     let line = syntax.include_line(ours);
     write!(
         f,
@@ -667,7 +518,10 @@ mod tests {
     fn parses_key_specs() {
         assert_eq!(spec("/"), ("".into(), "slash".into()));
         assert_eq!(spec("F9"), ("".into(), "F9".into()));
-        assert_eq!(spec("super+shift+/"), ("SUPER SHIFT".into(), "slash".into()));
+        assert_eq!(
+            spec("super+shift+/"),
+            ("SUPER SHIFT".into(), "slash".into())
+        );
         assert_eq!(spec("CTRL++"), ("CTRL".into(), "plus".into()));
         assert_eq!(spec("Control_R"), ("".into(), "Control_R".into()));
         assert_eq!(spec("ALT + D"), ("ALT".into(), "d".into()));
@@ -706,7 +560,7 @@ mod tests {
 
     #[test]
     fn keeps_binds_and_autostart_apart() {
-        let dir = std::env::temp_dir().join(format!("talkist-cli-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("talkist-hypr-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ours = dir.join("talkist.lua");
         let k = parse_key_spec("F9").unwrap();

@@ -5,10 +5,10 @@ Name:           talkist
 Version: 1.0.0
 Release:        1
 Summary:        Local-only push-to-talk dictation
-License:        Proprietary
+License:        MIT
 URL:            https://github.com/danieldelaney/talkist
 
-# Library dependencies (webkit2gtk, gtk, alsa, dbus) are required through
+# Library dependencies (gtk3, alsa, xkbcommon, dbus) are required through
 # their ELF sonames, generated automatically from the shipped binary.
 # libayatana-appindicator is loaded dynamically at runtime, so it must be
 # named explicitly.

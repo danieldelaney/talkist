@@ -1,5 +1,5 @@
-import Foundation
 import CryptoKit
+import Foundation
 
 struct UpdateManifest: Codable {
     let version: String
@@ -10,12 +10,14 @@ struct UpdateManifest: Codable {
     let sha256: String
 }
 
-/// Self-updater: minisign-verified `update-mac.json` manifest (same signing
-/// key as Linux, separate manifest), downloaded zip verified by sha256 +
-/// size, then a detached shell swaps the bundle and relaunches.
+/// Opt-in updater: checks a minisign-verified `update-mac.json` manifest once a
+/// day and exposes a manual "Update to X.Y.Z" row in the tray menu. Installing
+/// verifies SHA-256 + size + Team-ID-pinned `codesign` before swapping the
+/// bundle and relaunching.
 final class Updater {
     static let manifestURL = "https://github.com/danieldelaney/talkist/releases/latest/download/update-mac.json"
     static let signatureURL = "https://github.com/danieldelaney/talkist/releases/latest/download/update-mac.json.minisig"
+    static let teamRequirement = "anchor apple generic and certificate leaf[subject.OU] = \"367XU828P7\""
 
     private(set) var available: UpdateManifest?
     private let lock = NSLock()
@@ -24,8 +26,6 @@ final class Updater {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0"
     }
 
-    /// Poll for updates; calls onAvailable on the main thread when one is
-    /// found, then rechecks every 24 h (same cadence as the Linux build).
     func startChecks(onAvailable: @escaping (UpdateManifest) -> Void) {
         Thread.detachNewThread { [weak self] in
             while true {
@@ -68,8 +68,6 @@ final class Updater {
         return manifest
     }
 
-    /// Downloads the zip, verifies it, extracts it, then swaps + relaunches
-    /// (the process exits). On failure the error is reported and the app stays.
     func downloadAndInstall(
         manifest: UpdateManifest,
         onProgress: @escaping (Int) -> Void,
@@ -86,7 +84,11 @@ final class Updater {
         }
     }
 
-    private func install(manifest: UpdateManifest, onProgress: @escaping (Int) -> Void, onStage: @escaping (String) -> Void) throws {
+    private func install(
+        manifest: UpdateManifest,
+        onProgress: @escaping (Int) -> Void,
+        onStage: @escaping (String) -> Void
+    ) throws {
         let dir = Paths.cacheDir
         let zip = dir.appendingPathComponent("Talkist_\(manifest.version)_arm64.zip")
 
@@ -109,15 +111,14 @@ final class Updater {
         try? FileManager.default.removeItem(at: zip)
         try FileManager.default.moveItem(at: localURL, to: zip)
 
-        let data = try Data(contentsOf: zip, options: .mappedIfSafe)
         let actualSize = (try? FileManager.default.attributesOfItem(atPath: zip.path)[.size] as? Int) ?? 0
-        guard actualSize == manifest.size,
-              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == manifest.sha256 else {
+        let actualSHA = try ModelStore.sha256File(at: zip)
+        guard actualSize == manifest.size, actualSHA == manifest.sha256 else {
             try? FileManager.default.removeItem(at: zip)
             throw NSError(domain: "talkist", code: 1, userInfo: [NSLocalizedDescriptionKey: "downloaded update failed verification"])
         }
 
-        DispatchQueue.main.async { onStage("Installing...") }
+        DispatchQueue.main.async { onStage("Installing…") }
         let extractDir = dir.appendingPathComponent("update-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
         let ditto = Process()
@@ -136,7 +137,7 @@ final class Updater {
         }
         let cs = Process()
         cs.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        cs.arguments = ["--verify", newApp.path]
+        cs.arguments = ["--verify", "--deep", "--strict", "-R", Self.teamRequirement, newApp.path]
         try cs.run()
         cs.waitUntilExit()
         guard cs.terminationStatus == 0 else {
@@ -153,7 +154,7 @@ final class Updater {
         let canWriteInPlace = FileManager.default.isWritableFile(atPath: parentDir)
             && FileManager.default.isWritableFile(atPath: appPath)
         if canWriteInPlace {
-            DispatchQueue.main.async { onStage("Restarting...") }
+            DispatchQueue.main.async { onStage("Restarting…") }
             AppRelaunch.relaunch(replacing: newApp.path, cleanupPaths: [extractDir.path, zip.path])
         } else {
             try AppRelaunch.replaceWithAdminPrivileges(
@@ -161,7 +162,7 @@ final class Updater {
                 targetPath: appPath,
                 cleanupPaths: [extractDir.path, zip.path]
             )
-            DispatchQueue.main.async { onStage("Restarting...") }
+            DispatchQueue.main.async { onStage("Restarting…") }
             AppRelaunch.relaunch(replacing: nil)
         }
     }
@@ -181,8 +182,6 @@ final class Updater {
         let task = URLSession.shared.dataTask(with: request) { d, r, e in
             if let e { error = e }
             if let http = r as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                // No manifest published yet: stay silent (parity with ureq's
-                // error-on-non-2xx in the Rust updater).
                 data = nil
             } else {
                 data = d
@@ -196,7 +195,6 @@ final class Updater {
         return data
     }
 
-    /// Small semver compare for x.y.z strings.
     static func isNewer(_ a: String, than b: String) -> Bool {
         func parts(_ v: String) -> [Int] {
             v.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
@@ -208,5 +206,68 @@ final class Updater {
             if av != bv { return av > bv }
         }
         return false
+    }
+}
+
+enum AppRelaunch {
+    private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func appleScriptEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    static func replaceWithAdminPrivileges(
+        newPath: String,
+        targetPath: String,
+        cleanupPaths: [String] = []
+    ) throws {
+        let src = shellQuote(newPath)
+        let dst = shellQuote(targetPath)
+        let incoming = shellQuote(targetPath + ".incoming")
+        var cmd = "mv \(src) \(incoming) && rm -rf \(dst) && mv \(incoming) \(dst)"
+        for path in cleanupPaths {
+            cmd += "; rm -rf \(shellQuote(path))"
+        }
+        let script = "do shell script \"\(appleScriptEscape(cmd))\" with administrator privileges"
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = ["-e", script]
+        try task.run()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else {
+            throw NSError(
+                domain: "talkist",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "Administrator permission is required to update Talkist."]
+            )
+        }
+    }
+
+    static func relaunch(replacing newPath: String?, cleanupPaths: [String] = []) {
+        let app = Bundle.main.bundlePath
+        let qApp = shellQuote(app)
+        var script = "sleep 1\n"
+        if let newPath {
+            let qNew = shellQuote(newPath)
+            let qIncoming = shellQuote(app + ".incoming")
+            script += """
+            if mv \(qNew) \(qIncoming) 2>/dev/null; then
+                rm -rf \(qApp)
+                mv \(qIncoming) \(qApp)
+            fi
+            """
+        }
+        for path in cleanupPaths {
+            script += "\nrm -rf \(shellQuote(path))"
+        }
+        script += "\nopen \(qApp)\n"
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", script]
+        try? task.run()
+        exit(0)
     }
 }

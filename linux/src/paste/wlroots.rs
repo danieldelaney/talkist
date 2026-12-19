@@ -13,6 +13,10 @@
 //    seat's layout. Characters the layout lacks are typed with a private
 //    keymap holding exactly those characters; native Wayland clients honour
 //    it, XWayland ones do not.
+// 3. XTEST, when the focused window is an XWayland one (Hyprland and Sway can
+//    tell): the text goes to XWayland's own X server, the way xdotool types.
+//    Characters the layout lacks are bound to spare X keycodes for the
+//    moment, which X clients do pick up, so they arrive intact too.
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
@@ -43,6 +47,7 @@ const KEYMAP_CHARS: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     InputMethod,
+    Xtest,
     VirtualKeyboard,
 }
 
@@ -81,6 +86,13 @@ pub fn insert_text(text: &str) -> Result<Method> {
             Ok(true) => return Ok(Method::InputMethod),
             Ok(false) => {}
             Err(e) => eprintln!("input-method insert failed: {e:#}"),
+        }
+    }
+
+    if focused_is_xwayland() {
+        match type_via_xtest(text) {
+            Ok(()) => return Ok(Method::Xtest),
+            Err(e) => eprintln!("XTEST typing into XWayland failed: {e:#}"),
         }
     }
 
@@ -215,6 +227,66 @@ fn type_via_virtual_keyboard(
     }
     vk.destroy();
     queue.roundtrip(state)?;
+    Ok(())
+}
+
+/// Whether the focused window belongs to XWayland. Only Hyprland and Sway
+/// can say; elsewhere this is false and the virtual keyboard is used.
+fn focused_is_xwayland() -> bool {
+    use std::process::Command;
+    let json = |cmd: &mut Command| -> Option<serde_json::Value> {
+        let out = cmd.output().ok().filter(|o| o.status.success())?;
+        serde_json::from_slice(&out.stdout).ok()
+    };
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        return json(Command::new("hyprctl").args(["activewindow", "-j"]))
+            .and_then(|w| w.get("xwayland")?.as_bool())
+            .unwrap_or(false);
+    }
+    if std::env::var_os("SWAYSOCK").is_some() {
+        fn focused(n: &serde_json::Value) -> Option<&serde_json::Value> {
+            if n.get("focused")?.as_bool() == Some(true) {
+                return Some(n);
+            }
+            ["nodes", "floating_nodes"]
+                .iter()
+                .filter_map(|k| n.get(*k)?.as_array())
+                .flatten()
+                .find_map(focused)
+        }
+        return json(Command::new("swaymsg").args(["-t", "get_tree", "-r"]))
+            .as_ref()
+            .and_then(focused)
+            .and_then(|n| n.get("shell")?.as_str().map(|s| s == "xwayland"))
+            .unwrap_or(false);
+    }
+    false
+}
+
+/// Type into the focused XWayland window through the X server's XTEST
+/// extension. enigo binds characters the layout lacks to unused X keycodes
+/// and unbinds them when dropped.
+fn type_via_xtest(text: &str) -> Result<()> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+    if std::env::var_os("DISPLAY").is_none() {
+        return Err(anyhow!("DISPLAY is not set"));
+    }
+    let mut en = Enigo::new(&Settings::default()).context("cannot connect to XWayland")?;
+    // The first key event after X switches to the XTEST keyboard gets lost
+    // (seen on a fresh Xwayland under Sway): spend it on a bare Shift tap.
+    en.key(Key::Shift, Direction::Click)?;
+    std::thread::sleep(Duration::from_millis(30));
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            en.key(Key::Return, Direction::Click)?;
+        }
+        if !line.is_empty() {
+            en.text(line)?;
+        }
+    }
+    // X clients turn keycodes into characters with their own copy of the
+    // keymap; let them handle the events before the temporary bindings go.
+    std::thread::sleep(Duration::from_millis(150));
     Ok(())
 }
 

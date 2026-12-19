@@ -69,3 +69,19 @@ targets:
           [ -d "$FWDIR" ] || exit 0
           rm -rf "$FWDIR/onnxruntime.framework" "$FWDIR/SherpaOnnxC.framework"
           rmdir "$FWDIR" 2>/dev/null || true
+    scheme:
+      testTargets:
+        - TalkistTests
+  TalkistTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - TalkistTests
+    dependencies:
+      - target: Talkist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.talkist.app.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Talkist.app/Contents/MacOS/Talkist"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        GENERATE_INFOPLIST_FILE: true

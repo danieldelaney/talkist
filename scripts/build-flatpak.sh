@@ -3,7 +3,7 @@ set -euo pipefail
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-version="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/src-tauri/Cargo.toml" | jq -r '.packages[0].version')"
+version="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/linux/Cargo.toml" | jq -r '.packages[0].version')"
 arch="$(uname -m)"
 fp_dir="$root/packaging/flatpak"
 stage="$fp_dir/stage"
@@ -16,17 +16,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ ! -x "$root/src-tauri/target/release/talkist" ]; then
-  cargo build --release --manifest-path "$root/src-tauri/Cargo.toml"
+if [ ! -x "$root/linux/target/release/talkist" ]; then
+  cargo build --release --manifest-path "$root/linux/Cargo.toml"
 fi
 
 rm -rf "$stage" "$build_dir" "$repo_dir"
 mkdir -p "$stage/lib" "$stage/icons"
 
-install -Dm755 "$root/src-tauri/target/release/talkist" "$stage/talkist"
-cp "$root/src-tauri/icons/32x32.png" "$stage/icons/32x32.png"
-cp "$root/src-tauri/icons/128x128.png" "$stage/icons/128x128.png"
-cp "$root/src-tauri/icons/256x256.png" "$stage/icons/256x256.png"
+install -Dm755 "$root/linux/target/release/talkist" "$stage/talkist"
+cp "$root/linux/icons/32x32.png" "$stage/icons/32x32.png"
+cp "$root/linux/icons/128x128.png" "$stage/icons/128x128.png"
+cp "$root/linux/icons/256x256.png" "$stage/icons/256x256.png"
 
 # Bundle libayatana-appindicator3 and its small dbusmenu/indicator deps, which
 # are not shipped in org.gnome.Platform.

@@ -1,12 +1,62 @@
 import AppKit
 
-/// NSStatusItem + NSMenu + tray status state machine, ported from
-/// run_tray_status_loop (main.rs): Transcribing is delayed 150 ms so fast
-/// recognitions never flicker, and once shown it stays for at least 400 ms.
-final class TrayController: NSObject, NSMenuDelegate {
-    private static let transcribingDelay = 0.15
-    private static let minTranscribingTime = 0.4
+/// Pure anti-flicker state machine for the menu-bar icon: delays `transcribing`
+/// by 150 ms so fast recognitions never flicker, and holds it for at least
+/// 400 ms once shown.
+struct TrayStatusHysteresis {
+    static let transcribingDelay: TimeInterval = 0.15
+    static let minTranscribingTime: TimeInterval = 0.40
 
+    private(set) var displayed: Status = .idle
+    private var pending: (Status, Date)?
+    private var transcribingSince: Date?
+
+    var nextDeadline: Date? { pending?.1 }
+
+    mutating func onStatus(_ status: Status, now: Date) -> Status? {
+        switch status {
+        case .recording, .downloading:
+            pending = nil
+            transcribingSince = nil
+            if displayed != status {
+                displayed = status
+                return status
+            }
+        case .transcribing:
+            if displayed != .transcribing {
+                pending = (status, now.addingTimeInterval(Self.transcribingDelay))
+            }
+        case .idle:
+            if pending?.0 == .transcribing {
+                pending = nil
+                transcribingSince = nil
+            } else if displayed == .transcribing {
+                let deadline = (transcribingSince ?? now).addingTimeInterval(Self.minTranscribingTime)
+                if deadline > now {
+                    pending = (status, deadline)
+                    return nil
+                }
+            } else {
+                pending = nil
+            }
+            if displayed != status {
+                displayed = status
+                return status
+            }
+        }
+        return nil
+    }
+
+    mutating func onTimeout(now: Date) -> Status? {
+        guard let (status, _) = pending else { return nil }
+        pending = nil
+        displayed = status
+        transcribingSince = (status == .transcribing) ? now : nil
+        return status
+    }
+}
+
+final class TrayController: NSObject, NSMenuDelegate {
     private let item: NSStatusItem
     private let statusChannel: StatusChannel
     private let menu = NSMenu()
@@ -192,61 +242,24 @@ final class TrayController: NSObject, NSMenuDelegate {
     }
 
     private func runTrayStatusLoop() {
-        var displayed = Status.idle
-        var pending: (Status, Date)?
-        var transcribingSince: Date?
+        var sm = TrayStatusHysteresis()
 
         while true {
-            var event: Status?
-            var timedOut = false
-            if let (_, deadline) = pending {
+            let next: Status?
+            if let deadline = sm.nextDeadline {
                 let wait = max(0, deadline.timeIntervalSinceNow)
-                if let status = statusChannel.recv(timeout: wait) { event = status } else { timedOut = true }
+                if let status = statusChannel.recv(timeout: wait) {
+                    next = sm.onStatus(status, now: Date())
+                } else {
+                    next = sm.onTimeout(now: Date())
+                }
             } else {
                 guard let status = statusChannel.recv(timeout: nil) else { break }
-                event = status
+                next = sm.onStatus(status, now: Date())
             }
-
-            if let status = event {
-                let now = Date()
-                switch status {
-                case .recording, .downloading:
-                    pending = nil
-                    transcribingSince = nil
-                    if displayed != status {
-                        setTrayStatus(status)
-                        displayed = status
-                    }
-                case .transcribing:
-                    if displayed != .transcribing {
-                        pending = (status, now.addingTimeInterval(Self.transcribingDelay))
-                    }
-                case .idle:
-                    if pending?.0 == .transcribing {
-                        pending = nil
-                        transcribingSince = nil
-                    } else if displayed == .transcribing {
-                        let deadline = (transcribingSince ?? now).addingTimeInterval(Self.minTranscribingTime)
-                        if deadline > now {
-                            pending = (status, deadline)
-                            continue
-                        }
-                    } else {
-                        pending = nil
-                    }
-                    if displayed != status {
-                        setTrayStatus(status)
-                        displayed = status
-                    }
-                }
-                continue
+            if let status = next {
+                setTrayStatus(status)
             }
-
-            guard timedOut, let (status, _) = pending else { continue }
-            pending = nil
-            setTrayStatus(status)
-            displayed = status
-            transcribingSince = (status == .transcribing) ? Date() : nil
         }
     }
 }
