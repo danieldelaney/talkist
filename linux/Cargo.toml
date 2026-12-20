@@ -1,6 +1,6 @@
 [package]
 name = "talkist"
-version = "1.0.1"
+version = "1.0.2"
 description = "Local-only push-to-talk dictation"
 license = "MIT"
 edition = "2021"
