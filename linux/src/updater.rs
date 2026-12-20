@@ -12,8 +12,10 @@ use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::io::{BufWriter, Read, Write};
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -274,11 +276,38 @@ fn download_and_install(app: &Arc<App>, manifest: &UpdateManifest) -> Result<()>
     }
     let _ = std::fs::remove_file(path);
 
-    // Relaunch the newly installed binary and quit this instance cleanly.
-    let exe = std::env::current_exe().unwrap_or_else(|_| "/usr/bin/talkist".into());
-    let _ = Command::new(exe).spawn();
-    app.quit();
+    // Schedule an in-place `exec` relaunch on the main thread after GTK exits
+    // and the single-instance socket is removed. On Linux, `/proc/self/exe`
+    // gains a ` (deleted)` suffix once rpm/dpkg replaces the binary on disk, so
+    // strip it before relaunching.
+    let current = std::env::current_exe().ok();
+    let exe = resolve_relaunch_path(current.as_deref(), Path::new("/usr/bin/talkist"));
+    app.request_restart(exe);
     Ok(())
+}
+
+fn strip_deleted_suffix(path: &Path) -> PathBuf {
+    const DELETED_SUFFIX: &[u8] = b" (deleted)";
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.strip_suffix(DELETED_SUFFIX) {
+        Some(stripped) => PathBuf::from(OsString::from_vec(stripped.to_vec())),
+        None => path.to_path_buf(),
+    }
+}
+
+fn resolve_relaunch_path(current_exe: Option<&Path>, system_bin: &Path) -> PathBuf {
+    if let Some(exe) = current_exe {
+        let cleaned = strip_deleted_suffix(exe);
+        if cleaned != exe && cleaned.exists() {
+            return cleaned;
+        }
+    }
+    if system_bin.exists() {
+        return system_bin.to_path_buf();
+    }
+    current_exe
+        .map(strip_deleted_suffix)
+        .unwrap_or_else(|| system_bin.to_path_buf())
 }
 
 fn manifest_format(manifest: &UpdateManifest) -> PackageFormat {
@@ -480,5 +509,56 @@ mod tests {
     fn rejects_invalid_minisign_signature() {
         let bytes = br#"{"version":"1.1.0","package":"talkist","architecture":"aarch64","url":"https://github.com/danieldelaney/talkist/releases/download/v1.1.0/a.rpm","size":1,"sha256":"00"}"#;
         assert!(verify_and_parse_manifest(bytes, "not a signature", PUBLIC_KEY, "aarch64", "1.0.0").is_err());
+    }
+
+    #[test]
+    fn strips_linux_deleted_suffix_from_current_exe() {
+        assert_eq!(
+            strip_deleted_suffix(Path::new("/usr/bin/talkist (deleted)")),
+            PathBuf::from("/usr/bin/talkist")
+        );
+        assert_eq!(
+            strip_deleted_suffix(Path::new("/usr/bin/talkist")),
+            PathBuf::from("/usr/bin/talkist")
+        );
+    }
+
+    #[test]
+    fn resolves_relaunch_path_after_package_replacement() {
+        let dir = std::env::temp_dir().join(format!("talkist-relaunch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let system_bin = dir.join("usr-bin-talkist");
+        let custom_bin = dir.join("opt-talkist");
+        let dev_bin = dir.join("target-talkist");
+        std::fs::write(&system_bin, b"").unwrap();
+        std::fs::write(&custom_bin, b"").unwrap();
+        std::fs::write(&dev_bin, b"").unwrap();
+
+        // Standard packaged install replaced in place by rpm/dpkg.
+        let deleted_sys = PathBuf::from(format!("{} (deleted)", system_bin.display()));
+        assert_eq!(
+            resolve_relaunch_path(Some(&deleted_sys), &system_bin),
+            system_bin
+        );
+
+        // Custom-prefix packaged install replaced in place.
+        let deleted_custom = PathBuf::from(format!("{} (deleted)", custom_bin.display()));
+        assert_eq!(
+            resolve_relaunch_path(Some(&deleted_custom), &system_bin),
+            custom_bin
+        );
+
+        // Unreplaced dev binary prefers the newly installed system binary.
+        assert_eq!(
+            resolve_relaunch_path(Some(&dev_bin), &system_bin),
+            system_bin
+        );
+
+        // Missing current_exe falls back to system binary.
+        assert_eq!(resolve_relaunch_path(None, &system_bin), system_bin);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

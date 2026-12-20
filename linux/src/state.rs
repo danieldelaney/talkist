@@ -64,6 +64,7 @@ struct MutableState {
     updating: bool,
     runtime_started: bool,
     cmds: Option<Sender<Cmd>>,
+    restart_exe: Option<PathBuf>,
 }
 
 pub struct App {
@@ -93,6 +94,7 @@ impl App {
                 updating: false,
                 runtime_started: false,
                 cmds: None,
+                restart_exe: None,
             }),
             model_dir,
             status_tx,
@@ -264,9 +266,19 @@ impl App {
     }
 
     pub fn quit(&self) {
+        self.send_audio_cmd(Cmd::Cancel);
         glib::MainContext::default().invoke(|| {
             gtk::main_quit();
         });
+    }
+
+    pub fn request_restart(&self, exe: PathBuf) {
+        self.state.lock().unwrap().restart_exe = Some(exe);
+        self.quit();
+    }
+
+    pub fn take_restart_exe(&self) -> Option<PathBuf> {
+        self.state.lock().unwrap().restart_exe.take()
     }
 
     // ---- Model setup -------------------------------------------------------

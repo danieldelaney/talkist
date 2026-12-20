@@ -76,4 +76,14 @@ fn main() {
     }
 
     gtk::main();
+
+    tray::shutdown();
+    cli::remove_socket();
+
+    if let Some(exe) = app.take_restart_exe() {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&exe).exec();
+        eprintln!("failed to relaunch {}: {err}", exe.display());
+        std::process::exit(1);
+    }
 }

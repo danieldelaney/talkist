@@ -162,6 +162,14 @@ pub fn init(app: Arc<App>, files_ready: bool) {
     }));
 }
 
+/// Tear down the system tray icon on the GTK main thread before exiting or
+/// relaunching.
+pub fn shutdown() {
+    TRAY.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
 /// Refresh the tray menu on the GTK main thread. Mutates existing items in
 /// place when row IDs match; rebuilds DBusMenu only on structural changes.
 pub fn sync_menu(entries: &[MenuEntry]) {

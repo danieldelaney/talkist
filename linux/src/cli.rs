@@ -7,8 +7,10 @@ use crate::state::App;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+static BOUND_SOCKET: OnceLock<PathBuf> = OnceLock::new();
 
 const USAGE: &str = "\
 Usage: talkist [COMMAND]
@@ -151,6 +153,7 @@ pub fn serve(app: Arc<App>) {
             return;
         }
     };
+    let _ = BOUND_SOCKET.set(path);
     std::thread::Builder::new()
         .name("cli-socket".into())
         .spawn(move || {
@@ -166,6 +169,15 @@ pub fn serve(app: Arc<App>) {
             }
         })
         .expect("failed to spawn cli socket thread");
+}
+
+/// Remove the runtime socket bound by this process before exiting or
+/// `exec`-relaunching, so a replacement instance does not mistake us for an
+/// already-running copy.
+pub fn remove_socket() {
+    if let Some(path) = BOUND_SOCKET.get() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn handle(app: &Arc<App>, cmd: &str) -> String {
