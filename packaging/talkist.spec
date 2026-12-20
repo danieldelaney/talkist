@@ -2,7 +2,7 @@
 # talkist_bin / talkist_payload defines at the release binary and the payload
 # tree (packaging/debroot holds the files both package formats ship).
 Name:           talkist
-Version: 1.0.0
+Version: 1.0.1
 Release:        1
 Summary:        Local-only push-to-talk dictation
 License:        MIT

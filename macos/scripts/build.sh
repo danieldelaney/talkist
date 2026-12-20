@@ -4,7 +4,7 @@
 # SIGNING_CERT_PASSWORD in the environment.
 set -euo pipefail
 
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.0.1}"
 cd "$(dirname "$0")/.."
 
 xcodegen generate
