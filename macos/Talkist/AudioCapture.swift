@@ -1,38 +1,46 @@
-import Foundation
-import AVFoundation
 import AVFAudio
+import AVFoundation
+import Foundation
 
-/// Bounded mailbox with capacity 1 (the Swift equivalent of Rust's
-/// `sync_channel(1)`): `trySend` drops when the consumer hasn't picked up the
-/// previous item ("asr busy, utterance dropped").
-final class BoundedMailbox<T> {
-    private let slots = DispatchSemaphore(value: 1) // one free slot
-    private let ready = DispatchSemaphore(value: 0) // item present
-    private let lock = NSLock()
-    private var item: T?
+/// Bounded FIFO queue for utterances awaiting offline ASR decoding.
+/// Keeps rapid back-to-back dictations in order instead of silently dropping
+/// while a previous utterance finishes decoding.
+final class UtteranceQueue<T> {
+    private let capacity: Int
+    private let cond = NSCondition()
+    private var items: [T] = []
 
-    func trySend(_ value: T) -> Bool {
-        guard slots.wait(timeout: .now()) == .success else { return false }
-        lock.lock()
-        item = value
-        lock.unlock()
-        ready.signal()
+    init(capacity: Int = 4) {
+        self.capacity = max(1, capacity)
+    }
+
+    func enqueue(_ value: T) -> Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        guard items.count < capacity else { return false }
+        items.append(value)
+        cond.signal()
         return true
     }
 
-    func receive() -> T {
-        ready.wait()
-        lock.lock()
-        let value = item!
-        item = nil
-        lock.unlock()
-        slots.signal()
-        return value
+    func dequeue() -> T {
+        cond.lock()
+        defer { cond.unlock() }
+        while items.isEmpty {
+            cond.wait()
+        }
+        return items.removeFirst()
+    }
+
+    var count: Int {
+        cond.lock()
+        defer { cond.unlock() }
+        return items.count
     }
 }
 
-/// Multi-producer channel for tray status, with the `recv_timeout` behavior
-/// the tray state machine needs.
+/// Multi-producer channel for tray status, supporting timed waits for the tray
+/// anti-flicker hysteresis loop.
 final class StatusChannel {
     private let cond = NSCondition()
     private var queue: [Status] = []
@@ -58,25 +66,40 @@ final class StatusChannel {
     }
 }
 
-enum Cmd { case start, stopSend }
-enum Status: Equatable { case idle, recording, transcribing, downloading }
+enum Cmd {
+    case start
+    case stopSend
+    case cancel
+}
 
-/// Mic capture actor: a serial queue owns the AVAudioEngine (the AVFoundation
-/// equivalent of the cpal stream the Rust actor thread owns); commands arrive
-/// from the hotkey path, 16 kHz mono utterances leave for the recognizer.
+enum Status: Equatable {
+    case idle
+    case recording
+    case transcribing
+    case downloading
+}
+
+/// Mic capture actor: a serial queue owns the AVAudioEngine lifecycle, while
+/// audio tap callbacks append 16 kHz mono frames directly under `sampleLock`
+/// so stopping never drops trailing audio frames.
 final class AudioCapture {
+    private static let maxRecordingDuration: TimeInterval = 5 * 60
+    private static let maxSamples = 16000 * 5 * 60
+    private static let minUtteranceSamples = 3200 // 0.2 s at 16 kHz
+
     private let queue = DispatchQueue(label: "com.talkist.audio")
-    private let asrMailbox: BoundedMailbox<[Float]>
+    private let asrQueue: UtteranceQueue<[Float]>
     private let statusChannel: StatusChannel
+    private let sampleLock = NSLock()
+    private var samples: [Float] = []
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
-    private var nativeFormat: AVAudioFormat?
-    private var samples: [Float] = []
+    private var maxDurationTimer: DispatchWorkItem?
     private var recording = false
     private var startRequested = false
 
-    init(asrMailbox: BoundedMailbox<[Float]>, statusChannel: StatusChannel) {
-        self.asrMailbox = asrMailbox
+    init(asrQueue: UtteranceQueue<[Float]>, statusChannel: StatusChannel) {
+        self.asrQueue = asrQueue
         self.statusChannel = statusChannel
     }
 
@@ -125,6 +148,9 @@ final class AudioCapture {
         case .stopSend:
             startRequested = false
             stopAndSend()
+        case .cancel:
+            startRequested = false
+            cancelRecording()
         }
     }
 
@@ -132,6 +158,7 @@ final class AudioCapture {
         do {
             try startRecording()
             recording = true
+            scheduleMaxDurationGuard()
             statusChannel.send(.recording)
         } catch {
             logStderr("mic start failed: \(error.localizedDescription)")
@@ -139,23 +166,32 @@ final class AudioCapture {
         }
     }
 
+    private func scheduleMaxDurationGuard() {
+        maxDurationTimer?.cancel()
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.recording else { return }
+            logStderr("max recording duration reached; stopping")
+            self.startRequested = false
+            self.stopAndSend()
+        }
+        maxDurationTimer = timer
+        queue.asyncAfter(deadline: .now() + Self.maxRecordingDuration, execute: timer)
+    }
+
     private func startRecording() throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let native = input.outputFormat(forBus: 0)
+        sampleLock.lock()
         samples = []
+        sampleLock.unlock()
         converter = nil
-        nativeFormat = native
 
-        // Tap at the device's native format and convert to 16 kHz mono
-        // ourselves (AVAudioConverter). The Rust build does the same thing in
-        // two steps (cpal capture + LinearResampler); this is one engine call
-        // and does not depend on the engine accepting a converted tap format.
         if native.sampleRate != 16000 || native.channelCount != 1 {
             let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
-            converter = try AVAudioConverter(from: native, to: target)
+            converter = AVAudioConverter(from: native, to: target)
         }
-        input.installTap(onBus: 0, bufferSize: 4096, format: native) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 2048, format: native) { [weak self] buffer, _ in
             guard let self else { return }
             if self.converter != nil {
                 self.convert(buffer)
@@ -168,12 +204,11 @@ final class AudioCapture {
         engine.prepare()
         try engine.start()
         self.engine = engine
-        logStderr("recording: \(native.sampleRate) Hz, \(native.channelCount) ch")
     }
 
     private func appendDirect(_ buffer: AVAudioPCMBuffer) {
         guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-        appendFrames(Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))))
+        appendFrames(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
 
     private func appendMixdown(_ buffer: AVAudioPCMBuffer) {
@@ -186,7 +221,7 @@ final class AudioCapture {
             for i in 0..<frames { mixed[i] += p[i] }
         }
         for i in 0..<frames { mixed[i] /= Float(ch) }
-        appendFrames(mixed)
+        mixed.withUnsafeBufferPointer { appendFrames($0) }
     }
 
     private func convert(_ buffer: AVAudioPCMBuffer) {
@@ -209,19 +244,26 @@ final class AudioCapture {
             logStderr("resample failed: \(err?.localizedDescription ?? "?")")
             return
         }
-        if status == .haveData, let channel = out.floatChannelData?[0] {
-            appendFrames(Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength))))
+        if status == .haveData, let channel = out.floatChannelData?[0], out.frameLength > 0 {
+            appendFrames(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
         }
     }
 
-    private func appendFrames(_ frames: [Float]) {
-        queue.async { [weak self] in
-            guard let self, self.recording else { return }
-            self.samples.append(contentsOf: frames)
+    private func appendFrames(_ frames: UnsafeBufferPointer<Float>) {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
+        let remaining = Self.maxSamples - samples.count
+        guard remaining > 0 else { return }
+        if frames.count <= remaining {
+            samples.append(contentsOf: frames)
+        } else {
+            samples.append(contentsOf: frames.prefix(remaining))
         }
     }
 
     private func teardownEngine() {
+        maxDurationTimer?.cancel()
+        maxDurationTimer = nil
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
@@ -229,25 +271,32 @@ final class AudioCapture {
         converter = nil
     }
 
-    private func stopAndSend() {
-        guard recording, let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        self.engine = nil
-        converter = nil
+    private func cancelRecording() {
+        guard recording else { return }
+        teardownEngine()
         recording = false
+        sampleLock.lock()
+        samples = []
+        sampleLock.unlock()
+        statusChannel.send(.idle)
+    }
+
+    private func stopAndSend() {
+        guard recording else { return }
+        teardownEngine()
+        recording = false
+        sampleLock.lock()
         let captured = samples
         samples = []
-        let peak = captured.lazy.map { abs($0) }.max() ?? 0
-        let rms = captured.isEmpty ? 0 : sqrt(captured.reduce(0) { $0 + $1 * $1 } / Float(captured.count))
-        logStderr("captured: \(captured.count) samples, peak \(peak), rms \(rms)")
-        if captured.count < 3200 {
+        sampleLock.unlock()
+
+        if captured.count < Self.minUtteranceSamples {
             statusChannel.send(.idle)
-            return // under 0.2 s, ignore
+            return
         }
         statusChannel.send(.transcribing)
-        if !asrMailbox.trySend(captured) {
-            logStderr("asr busy, utterance dropped")
+        if !asrQueue.enqueue(captured) {
+            logStderr("asr queue full, utterance dropped")
             statusChannel.send(.idle)
         }
     }

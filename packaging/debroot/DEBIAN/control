@@ -1,13 +1,12 @@
 Package: talkist
-Version: 1.0.0
+Version: 1.0.1
 Section: utils
 Priority: optional
 Architecture: amd64
-Depends: libwebkit2gtk-4.1-0, libayatana-appindicator3-1, libasound2t64, tar, bzip2, packagekit-tools
+Depends: libgtk-3-0t64 | libgtk-3-0, libayatana-appindicator3-1, libasound2t64, libxkbcommon0, tar, bzip2, packagekit-tools
 Recommends: gnome-shell-extension-appindicator
-Maintainer: dd <dd@localhost>
+Maintainer: Daniel Delaney <daniel@danieldelaney.net>
 Description: Talkist local-only push-to-talk dictation
  Push-to-talk voice dictation powered by NVIDIA Parakeet, running fully
  offline via sherpa-onnx. Global hotkey records, transcribes, and pastes
- the text at your cursor. Tray icon with enable/disable. No cloud, no
- accounts, no telemetry.
+ the text at your cursor. No cloud, no accounts, no telemetry.

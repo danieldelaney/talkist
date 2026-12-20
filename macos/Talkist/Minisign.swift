@@ -1,8 +1,7 @@
-import Foundation
 import CryptoKit
+import Foundation
 
-/// minisign signature verification (Ed25519 direct mode, what the Linux
-/// updater uses via minisign-verify) built on CryptoKit.
+/// Minisign signature verification (Ed25519 direct mode) built on CryptoKit.
 enum Minisign {
     static let publicKey = "RWTQDdQS8ZXehztOCrKTWpM0dKGPzAUzfLlMJ7lZNEhWS0VPSqNuf+UW"
 
@@ -10,7 +9,11 @@ enum Minisign {
     /// Layouts (after base64 decode):
     /// - public key: "Ed" (2) | key id (8) | ed25519 pubkey (32) = 42 bytes
     /// - signature:  "Ed" (2) | key id (8) | ed25519 sig (64)    = 74 bytes
-    static func verify(message: Data, signatureText: String) -> Bool {
+    static func verify(
+        message: Data,
+        signatureText: String,
+        publicKey: String = Self.publicKey
+    ) -> Bool {
         guard let keyBlob = base64Decode(publicKey), keyBlob.count == 42,
               keyBlob[0] == 0x45, keyBlob[1] == 0x64 else { return false }
         let keyID = keyBlob[2..<10]
@@ -24,7 +27,6 @@ enum Minisign {
         let sigBytes = Data(sigBlob[10..<74])
         let keyBytes = Data(keyBlob[10..<42])
         guard let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes) else { return false }
-        // Newer CryptoKit takes the 64-byte signature as raw Data directly.
         return pubKey.isValidSignature(sigBytes, for: message)
     }
 

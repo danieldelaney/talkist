@@ -13,22 +13,26 @@ agents, or telemetry.
 
 Or download a package directly from [GitHub Releases](https://github.com/danieldelaney/talkist/releases/latest).
 
-## Current platforms
+## Platforms
 
-- **macOS 13+** (Apple Silicon, Developer ID signed and notarized)
-- **Linux** (`x86_64` and `aarch64`):
+- **Linux** (`x86_64` and `aarch64`, pure Rust + native GTK3):
   - Native `.deb` (Debian 13 / Ubuntu 24.04+) and `.rpm` (Fedora) packages
   - Universal **Flatpak** bundle for any other distro (Arch, openSUSE, Silverblue/Bazzite, SteamOS, Mint, etc.)
-  - Supports GNOME (Wayland & X11), KDE Plasma (Wayland & X11), X11 desktops, and wlroots compositors (via `wtype` / `wl-copy`)
+  - Supports GNOME (Wayland & X11), KDE Plasma (Wayland & X11), X11 desktops, and wlroots compositors (Hyprland, Sway, Niri) via `zwp_input_method_v2`, `zwp_virtual_keyboard_v1`, XWayland XTEST, and `wl-copy` fallback
+- **macOS 13+** (Apple Silicon, native Swift/AppKit/SwiftUI, Developer ID signed and notarized)
 - Default hotkey: `F9`
 
-The speech model downloads on first launch and runs entirely on the local
-machine. Updates are signed with minisign and installed automatically on macOS
-or through PackageKit on Linux.
+The speech model downloads (with resume & SHA-256 verification) on first launch
+and runs entirely locally. Opt-in updates are signed with minisign and installed
+from the tray menu on macOS or through PackageKit on Linux.
 
 ## Building on Fedora
 
-    sudo dnf install cargo rustc cmake gcc-c++ jq webkit2gtk4.1-devel \
-      libayatana-appindicator-gtk3-devel librsvg2-devel \
-      openssl-devel alsa-lib-devel pkgconf-pkg-config rpm-build
+    sudo dnf install cargo rustc cmake gcc-c++ jq gtk3-devel \
+      libayatana-appindicator-gtk3-devel alsa-lib-devel \
+      libxkbcommon-devel libX11-devel pkgconf-pkg-config rpm-build
     scripts/build-rpm.sh
+
+## License
+
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import SwiftUI
 
 @main
@@ -24,6 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastInputMonitoringGranted = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // When hosted by XCTest, skip runtime startup so unit tests run
+        // offline and deterministically without touching audio or network.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return
+        }
+
         guard SingleInstance.acquire() else {
             DistributedNotificationCenter.default().postNotificationName(
                 .init("com.talkist.app.showSettings"), object: nil, userInfo: nil, deliverImmediately: true)
@@ -32,6 +39,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(showSettingsRequested),
             name: .init("com.talkist.app.showSettings"), object: nil)
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(handleSleepOrLock),
+            name: .init("com.apple.screenIsLocked"), object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(handleSleepOrLock),
+            name: NSWorkspace.willSleepNotification, object: nil)
 
         let config = Config.load()
         controller.apply(config)
@@ -71,6 +84,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func handleSleepOrLock() {
+        hotkey?.cancelActivePress()
+        audio?.send(.cancel)
+    }
+
     private func retryModelSetup() {
         if ModelStore.isReady(at: Paths.modelDir) {
             loadModelAndFinishSetup()
@@ -89,13 +107,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.modelStatusText = "Loading speech model…"
         syncTrayMenu()
 
-        let mailbox = BoundedMailbox<[Float]>()
+        let queue = UtteranceQueue<[Float]>(capacity: 4)
         Thread.detachNewThread { [weak self] in
             guard let self else { return }
             let ok = Recognizer.spawn(
                 modelDir: Paths.modelDir,
                 numThreads: numThreads,
-                mailbox: mailbox,
+                queue: queue,
                 statusChannel: self.statuses
             )
             DispatchQueue.main.async {
@@ -113,13 +131,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.controller.modelErrorDetail = nil
                 self.controller.modelReady = true
                 self.statuses.send(.idle)
-                self.finishSetup(mailbox: mailbox)
+                self.finishSetup(queue: queue)
             }
         }
     }
 
-    private func finishSetup(mailbox: BoundedMailbox<[Float]>) {
-        audio = AudioCapture(asrMailbox: mailbox, statusChannel: statuses)
+    private func finishSetup(queue: UtteranceQueue<[Float]>) {
+        audio = AudioCapture(asrQueue: queue, statusChannel: statuses)
 
         let shortcut = Shortcut.parse(controller.config.hotkey) ?? Shortcut.canonical(keyCode: 0x65, modifiers: [])
         let hotkey = Hotkey(shortcut: shortcut)
@@ -199,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static func shortModelError(_ error: Error) -> String {
+    static func shortModelError(_ error: Error) -> String {
         if let urlError = error as? URLError {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
@@ -214,9 +232,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let modelError = error as? ModelError {
             switch modelError {
-            case .checksum: return "Checksum mismatch"
+            case .missingChecksum, .checksum: return "Checksum mismatch"
+            case .incomplete, .missingFiles: return "Incomplete model"
             case .extraction: return "Extract failed"
-            case .missingFiles: return "Incomplete model"
             }
         }
         let nsError = error as NSError
@@ -285,6 +303,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
         window.makeKeyAndOrderFront(nil)
+    }
+}
+
+private enum SingleInstance {
+    static func acquire() -> Bool {
+        let path = NSHomeDirectory() + "/Library/Caches/talkist.lock"
+        let fd = open(path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return true }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return false
+        }
+        return true // fd stays open for the process lifetime: holds the lock
     }
 }
 

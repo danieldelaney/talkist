@@ -1,5 +1,4 @@
-/src-tauri/target/
-/src-tauri/gen/
+/linux/target/
 /macos/Talkist.xcodeproj/
 /macos/build/
 /packaging/debroot/usr/bin/

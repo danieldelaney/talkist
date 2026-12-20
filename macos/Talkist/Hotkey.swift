@@ -270,6 +270,18 @@ final class Hotkey {
         }
     }
 
+    /// Clear any held key/modifier state without triggering `onReleased` (used
+    /// when the system sleeps or the screen locks mid-recording).
+    func cancelActivePress() {
+        holdTimer?.cancel()
+        holdTimer = nil
+        pendingTapFlags = nil
+        passThroughKeyUp = false
+        keyDown = false
+        modifierDown = false
+        capsArmed = false
+    }
+
     func uninstall() {
         capsHold?.stop()
         capsHold = nil

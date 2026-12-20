@@ -5,6 +5,10 @@ import CoreGraphics
 /// the transcript, posts a synthetic Cmd+V at the cursor (requires
 /// Accessibility), and restores the previous clipboard contents.
 enum Paster {
+    /// Grace period before restoring the user's previous clipboard so heavier
+    /// Electron/web apps finish reading the pasted string.
+    private static let restoreDelay: TimeInterval = 0.25
+
     static var trusted: Bool { AXIsProcessTrusted() }
 
     @discardableResult
@@ -40,9 +44,7 @@ enum Paster {
         up.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: 0.01)
 
-        // Give the target app time to read the pasted string before restoring
-        // the previous clipboard; skip if something else wrote to it since.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
             restore(saved, to: pb, expectedChangeCount: pasteChangeCount)
         }
         return true

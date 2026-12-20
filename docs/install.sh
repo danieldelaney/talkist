@@ -5,6 +5,8 @@ set -eu
 
 REPO="danieldelaney/talkist"
 BASE="https://github.com/${REPO}/releases/latest/download"
+PUBLIC_KEY="RWTQDdQS8ZXehztOCrKTWpM0dKGPzAUzfLlMJ7lZNEhWS0VPSqNuf+UW"
+APPLE_TEAM_REQ='anchor apple generic and certificate leaf[subject.OU] = "367XU828P7"'
 
 fail() {
   printf 'talkist: %s\n' "$1" >&2
@@ -69,9 +71,20 @@ case "$OS" in
     ;;
 esac
 
-printf 'Fetching latest Talkist release metadata...\n'
-MANIFEST="$(curl -fsSL "${BASE}/${MANIFEST_NAME}")" || fail "could not fetch ${MANIFEST_NAME}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 
+printf 'Fetching latest Talkist release metadata...\n'
+MANIFEST_FILE="${TMP}/${MANIFEST_NAME}"
+curl -fsSL "${BASE}/${MANIFEST_NAME}" -o "$MANIFEST_FILE" || fail "could not fetch ${MANIFEST_NAME}"
+
+if command -v minisign >/dev/null 2>&1; then
+  SIG_FILE="${MANIFEST_FILE}.minisig"
+  curl -fsSL "${BASE}/${MANIFEST_NAME}.minisig" -o "$SIG_FILE" || fail "could not fetch ${MANIFEST_NAME}.minisig"
+  minisign -Vm "$MANIFEST_FILE" -x "$SIG_FILE" -P "$PUBLIC_KEY" >/dev/null || fail "release manifest signature verification failed"
+fi
+
+MANIFEST="$(cat "$MANIFEST_FILE")"
 VERSION="$(json_field "$MANIFEST" version)"
 URL="$(json_field "$MANIFEST" url)"
 SHA256="$(json_field "$MANIFEST" sha256)"
@@ -81,9 +94,6 @@ case "$URL" in
   "https://github.com/${REPO}/releases/download/"*) ;;
   *) fail "unexpected download URL: $URL" ;;
 esac
-
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 
 FILE="${URL##*/}"
 PKG="${TMP}/${FILE}"
@@ -108,7 +118,7 @@ case "$TARGET" in
     ditto -x -k "$PKG" "${TMP}/extract"
     APP_SRC="${TMP}/extract/Talkist.app"
     [ -d "$APP_SRC" ] || fail "Talkist.app not found in archive"
-    codesign --verify "$APP_SRC" || fail "app signature verification failed"
+    codesign --verify --deep --strict -R "$APPLE_TEAM_REQ" "$APP_SRC" || fail "app signature verification failed"
     pkill -x Talkist 2>/dev/null || true
     sleep 0.5
     if [ -w /Applications ] && { [ ! -e /Applications/Talkist.app ] || [ -w /Applications/Talkist.app ]; }; then
